@@ -1,6 +1,6 @@
 # HermanoAgents Technical Design
 
-**Status:** Proposed design; V1 not implemented
+**Status:** Proposed design; V1 implementation in progress
 
 **Audience:** AI systems, distributed-systems, ML, safety, and product engineers
 
@@ -20,9 +20,9 @@ V1 targets one consented group, a small number of Hermanos, a structured event q
 
 ### 1.1 Decision classification
 
-- **Settled:** authority boundaries; the twelve-step new-thread order; substantive offer gate; light allocation gate; soft grants; revalidation after pre-authoring delay; frozen authorship context; no artificial typing delay; multiple grants are allowed; participant consent and provenance are mandatory.
+- **Settled:** authority boundaries; the twelve-step new-thread order; substantive offer gate; light allocation gate; soft grants; revalidation after pre-authoring delay; frozen authorship context; no artificial typing delay; new-topic offers grant only the strongest bidder; reactive offers may grant multiple respondents; participant consent and provenance are mandatory.
 - **V1 choices:** a durable event log plus transactional scheduler; one persona model/adapter per Hermano; configured rather than learned delay distributions; bounded parallel generation; offline replay first.
-- **Open hypotheses:** whether attention and voice localize to different layers; whether two-stage inference improves behavioral fidelity; optimal delay distributions; appropriate multi-grant rate.
+- **Open hypotheses:** whether attention and voice localize to different layers; whether two-stage inference improves behavioral fidelity; optimal delay distributions; appropriate reactive multi-grant rate.
 
 ## 2. Problem statement
 
@@ -49,7 +49,7 @@ V1 is acceptable when:
 - every emitted external or personal claim links to an allowed provenance record or is explicitly framed as uncertainty/opinion;
 - automated conformance tests prove the twelve-step ordering and all invariants in §10.5;
 - a Hermano can pass at offer time and withdraw at revalidation time with no automatic re-offer pressure;
-- two grants for one event can schedule and author from distinct snapshots without locks serializing them;
+- two grants for one reactive thread offer can schedule and author from distinct snapshots without locks serializing them;
 - messages arriving after `generation.context_cutoff_seq` never enter that generation's prompt;
 - no configured artificial post-generation or “typing” sleep exists; observed send latency is queueing plus inference/streaming latency;
 - event expiry prevents new offers and grants, while already-running generations follow the configured sensitive-event cancellation policy;
@@ -84,7 +84,7 @@ V1 is acceptable when:
 | In-flight generation | Model inference whose input snapshot is frozen; later room messages are invisible to it. |
 | Reaction | Lightweight platform affordance attached to a message, distinct from a text message. |
 | Thread | Logical topic state that can be active, dormant, merged, or closed; chat ordering remains global. |
-| Floor | Scarce opportunity to add activity without overwhelming the room; grants may overlap. |
+| Floor | Scarce opportunity to add activity without overwhelming the room; grants may overlap for reactive turns, never for initiating one new topic. |
 | Real-person mode | Consent- and grounding-constrained simulation of actual participants. |
 | Fictional story mode | Separate product mode using fictional identities and explicitly fictional events. |
 
@@ -95,7 +95,7 @@ V1 is acceptable when:
 3. **Centralized coordination approximates distributed social judgment.** The Conductor models pace and contention; it is not a puppetmaster or dialogue author.
 4. **Time is state.** Store event time, ingestion time, offer time, scheduled time, context cutoffs, inference start/end, and emission time using UTC plus a monotonic clock for durations.
 5. **Snapshot, do not pretend omniscience.** Inspiration and authorship contexts may differ. An in-flight generation never changes its prompt.
-6. **Allow bounded disorder.** Multiple soft grants and parallel inference are valid; global serialization is limited to committing state and assigning message sequence numbers.
+6. **Allow bounded disorder within an established thread.** A new-topic offer grants only the strongest bidder. Reactive offers may issue multiple soft grants and run inference in parallel; global serialization is limited to committing state and assigning message sequence numbers.
 7. **Silence is not a simple negative label.** Availability, exposure, interest, coverage, and reaction choice are separate latent or observed variables.
 8. **Ground claims and minimize data.** Provenance, purpose, retention, and consent follow every imported datum.
 9. **Prefer inspectable decisions.** Structured reason codes and scores aid debugging, but free-form hidden reasoning is neither stored nor required.
@@ -151,8 +151,8 @@ The following order is normative and must not be collapsed:
 3. **Offer:** Conductor creates one offer sharing the same inspiration snapshot with selected Hermanos. It provides event facts and room state, not a rhetorical angle.
 4. **Independent bid:** each recipient returns `bid`, `pass`, or `defer`. A bid includes strength, coarse action class, relevance reasons, and optional redundancy key; it contains no final prose.
 5. **Light allocation gate:** Conductor checks freshness, sudden room change, fairness, concurrency budget, and redundant openings. It does not optimize the message's content.
-6. **Soft grant:** zero, one, or several bidders receive expiring grants.
-7. **Pre-authoring delay:** each grant samples an independent delay and persists a scheduled task. No model prompt is frozen yet.
+6. **Soft grant:** zero or one bidder receives an expiring grant. If any valid bids exist, it must be the strongest bid under the configured deterministic tie-break.
+7. **Pre-authoring delay:** the grant samples a delay and persists a scheduled task. No model prompt is frozen yet.
 8. **Fresh read:** when due, the Hermano receives current room state and re-evaluates.
 9. **Revalidate:** it chooses `start_thread`, `bridge`, `reply`, `react`, `pass`, or `withdraw`.
 10. **Begin inference:** for text actions, a policy-filtered authorship snapshot is captured and inference begins.
@@ -178,16 +178,11 @@ sequenceDiagram
     end
     C->>C: light allocation gate
     C-->>A: soft grant
-    C-->>B: soft grant
     C->>Q: schedule A + sampled delay
-    C->>Q: schedule B + sampled delay
     Q-->>A: due; current snapshot #412
     A->>A: revalidate → start
     A->>G: begin inference; freeze #412
     G-->>G: stream and emit message #413
-    Q-->>B: due; current snapshot #413
-    B->>B: revalidate → reply/withdraw
-    B->>G: optional inference; freeze #413
 ```
 
 ### 8.1 Implementation-oriented pseudocode
@@ -253,7 +248,7 @@ on_authoring_task_due(task_id):
 
 ### 8.3 Concurrent trace with crossed messages
 
-At sequence 500, A and B both bid on one event and receive grants. A's delay ends at 14:00:10 and freezes snapshot 501. B's delay ends at 14:00:12 and freezes snapshot 501 because A is still generating. B finishes first and commits message 502 at 14:00:14. A commits message 503 at 14:00:16. A's message does not acknowledge B because B's message was posted after A began inference. This is a valid crossed-message outcome. Thread linking may mark both as openings; post hoc UI grouping must not rewrite causal context.
+At sequence 500, an established thread receives a direct question. A and B both bid on the reactive offer and receive grants. A's delay ends at 14:00:10 and freezes snapshot 501. B's delay ends at 14:00:12 and freezes snapshot 501 because A is still generating. B finishes first and commits message 502 at 14:00:14. A commits message 503 at 14:00:16. A's message does not acknowledge B because B's message was posted after A began inference. This is a valid crossed-message outcome within an ongoing thread; it is not permitted for broaching a totally new topic.
 
 ### 8.4 Winning Hermano withdraws
 
@@ -267,7 +262,7 @@ Reactive turns begin from room activity rather than a Scout event:
 2. Conductor assesses whether a response window exists, considering direct address, unanswered questions, pace, intensity, participation, and in-flight work.
 3. It offers the floor to zero or more plausible Hermanos. The offer identifies the triggering message/thread and permitted action classes, not a desired answer.
 4. Each Hermano independently chooses `respond`, `react`, `pass`, or `defer` and may state a coarse intent.
-5. The same light allocation, soft-grant, delay, revalidation, snapshot, and inference rules apply.
+5. The light gate may issue zero, one, or several reactive grants, subject to concurrency and redundancy limits. Each grant retains the same delay, revalidation, snapshot, and inference rules.
 6. A delayed recipient may withdraw if the question was answered or react instead of sending text.
 
 V1 has no unsolicited interrupt bid. Consequently, Hermanos only act after a Scout-event or reactive offer. A later version may permit rate-limited interrupts subject to a Conductor floor gate; the Hermano would still own the proposed intent.
@@ -320,7 +315,7 @@ A grant can be revoked before inference for consent withdrawal, source invalidat
 6. `authorship_context.seq >= inspiration_context.seq` within a room.
 7. Generation input contains no room item with `seq > context_cutoff_seq`.
 8. No separate stochastic typing delay is scheduled after inference starts.
-9. Multiple grants for an event are legal and do not share delay samples or mutable prompts.
+9. A new-topic offer has at most one grant, awarded to the strongest bidder. Multiple grants are legal only for reactive offers on an established thread; they do not share delay samples or mutable prompts.
 10. Scout events never name a preferred speaker or contain generated final dialogue.
 11. A pass is not retried until offer cooldown expires or material state/event revision is recorded.
 12. Real-person first-person factual claims require claim-level provenance or must be blocked/reframed.
@@ -678,7 +673,7 @@ Trace `event_id → offer_id → bid_id → grant_id → task_id → revalidatio
 | Conductor decides content | Content-like schema fields or correlated phrasing | Strict enumerated API, no generation tool, schema lint, prompt and output audits. |
 | Correct voice, wrong hook | Low target/action accuracy despite high voice rating | Add causal-context/target training and revalidation examples; inspect retrieval. |
 | Right action, generic voice | Action metrics pass, blind voice ratings fail | Improve participant-authored data and persona adapter; content-controlled voice evaluation. |
-| Unnaturally sequential responses | Zero overlaps/crossings; deterministic completion order | Multiple grants, independent delays, bounded parallel workers, barrier tests. |
+| Unnaturally sequential responses inside ongoing threads | Zero overlaps/crossings; deterministic completion order | Reactive multi-grants, independent delays, bounded parallel workers, barrier tests. Never add overlap by granting multiple new-topic initiators. |
 | Agents know future messages | Prompt includes sequence beyond cutoff; retrospective references | Immutable snapshots, prompt hashes, causal replay tests, no mutable retrieval during generation. |
 | Personal event hallucination | Unsupported first-person claim | Claim ledger, post-generation grounding gate, default-deny sensitive categories, incident review. |
 | Stale event repeatedly offered | Offer age/attempt alerts | Hard expiry, bounded deferral, dedupe, terminal coverage/exhaustion state. |
@@ -697,7 +692,7 @@ Additional risks include reaction spam (reaction budgets), thread classifier dri
 - Offer, bid, pass, defer, light allocation, soft grant, withdrawal, reaction, and text actions.
 - Configured stochastic delay only before authorship; revalidation when due.
 - Immutable authorship snapshots and natural inference-streaming latency.
-- Multiple grants and a small bounded inference pool.
+- One strongest-bidder grant for new topics; bounded multi-grants for reactive turns; a small bounded inference pool.
 - Basic thread projection, provenance/claim ledger, audit log, consent checks, expiry and cooldowns.
 - Option A persona strategy with constrained task prompts.
 - Historical offline replay and sandbox review; no production impersonation or live external channel.
@@ -770,7 +765,7 @@ Each extension must preserve authority, context-freezing, consent, and provenanc
 3. What configured delay families and bounds best approximate each group while respecting availability uncertainty?
 4. How should a thread be represented when one message intentionally bridges several topics?
 5. What predeclared effect size and latency budget justify moving from A to C or B?
-6. When do complementary multi-grants become spam, and should the limit vary by room intensity?
+6. When do complementary reactive multi-grants become spam, and should the limit vary by room intensity?
 7. Which first-person statements count as personal factual claims versus stable preferences or obvious conversational opinions?
 8. How should streaming partial output be handled if a severe policy revocation arrives mid-stream?
 9. What participant-facing controls expose or edit persona data without creating a misleading promise of complete model deletion?
@@ -785,7 +780,7 @@ Each extension must preserve authority, context-freezing, consent, and provenanc
 | D-001 | Settled | Scout observes/normalizes; it does not choose speakers or dialogue. | Prevents world observation from becoming centralized authorship. |
 | D-002 | Settled | Conductor's first gate is substantive; final allocation gate is light. | Separates room readiness from participant-owned intent. |
 | D-003 | Settled | Offers can target several Hermanos; bids are independent. | Preserves selective participation and group variation. |
-| D-004 | Settled | Grants are soft and may be multiple for one event. | Enables withdrawal, pile-ons, and crossed messages. |
+| D-004 | Settled | New-topic offers grant only the strongest bidder; reactive offers may issue multiple soft grants. | Prevents coordinated-looking topic openings while preserving plausible overlap and crossed responses in ongoing conversation. |
 | D-005 | Settled | Stochastic delay occurs before authoring; revalidation follows it. | Allows time to change the conversational action. |
 | D-006 | Settled | Authorship context freezes when inference begins. | Prevents retroactive omniscience and yields causal replay. |
 | D-007 | Settled | Inference streaming supplies typing latency; no artificial typing delay. | Avoids double-counting latency. |

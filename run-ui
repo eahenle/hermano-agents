@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+python_command=python3
+
+if [ -x "$repo_dir/.venv/bin/python" ]; then
+  python_command="$repo_dir/.venv/bin/python"
+fi
+
+if ! "$python_command" -c "import streamlit" >/dev/null 2>&1; then
+  echo "Streamlit is not installed. Run: python3 -m venv .venv && .venv/bin/pip install -e '.[ui]'"
+  exit 1
+fi
+
+cd "$repo_dir"
+exec "$python_command" -m streamlit run streamlit_app.py "$@"
