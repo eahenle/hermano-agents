@@ -1,0 +1,66 @@
+{
+  "room_id": "room_dummy",
+  "mode": "fictional_sandbox",
+  "starts_at": "2026-07-25T17:00:00+00:00",
+  "policy_version": "dummy-policy-v1",
+  "consent_version": "dummy-consent-v1",
+  "maximum_grants": 2,
+  "timing": {
+    "bid_window_ms": 5000,
+    "cooldown_ms": 3600000,
+    "grant_ttl_ms": 600000,
+    "delay_minimum_ms": 1000,
+    "delay_maximum_ms": 3000,
+    "delay_seed": "fictional-demo-seed"
+  },
+  "personas": [
+    {
+      "hermano_id": "hermano_ana",
+      "display_name": "Ana",
+      "interest_keywords": ["scheduler", "API"],
+      "bid_strength": 0.82,
+      "voice_prefix": "Ana here—",
+      "consented": true
+    },
+    {
+      "hermano_id": "hermano_ben",
+      "display_name": "Ben",
+      "interest_keywords": ["cooking", "gardening"],
+      "bid_strength": 0.61,
+      "voice_prefix": "Ben's take:",
+      "consented": true
+    },
+    {
+      "hermano_id": "hermano_cam",
+      "display_name": "Cam",
+      "interest_keywords": ["release", "systems"],
+      "bid_strength": 0.74,
+      "voice_prefix": "Cam checking in:",
+      "consented": true
+    }
+  ],
+  "event": {
+    "kind": "technical_release",
+    "title": "Project X version 2.1 released",
+    "summary": "The fictional release introduces a scheduler API.",
+    "facts": [
+      {
+        "claim": "Version 2.1 was published",
+        "provenance_id": "prov_dummy_release"
+      }
+    ],
+    "observed_at": "2026-07-25T17:00:00+00:00",
+    "source_published_at": "2026-07-25T16:40:00+00:00",
+    "ingested_at": "2026-07-25T17:00:00+00:00",
+    "expires_at": "2026-07-25T19:00:00+00:00",
+    "dedupe_key": "fictional:project-x:2.1",
+    "sensitivity": "public",
+    "source_refs": [
+      {
+        "provenance_id": "prov_dummy_release",
+        "authorization_id": "auth_fictional_sandbox"
+      }
+    ],
+    "revision": 1
+  }
+}

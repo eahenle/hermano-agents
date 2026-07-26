@@ -1,0 +1,14 @@
+[theme]
+primaryColor = "#5865F2"
+backgroundColor = "#313338"
+secondaryBackgroundColor = "#2B2D31"
+textColor = "#F2F3F5"
+font = "sans serif"
+
+[browser]
+gatherUsageStats = false
+
+[server]
+headless = true
+runOnSave = true
+fileWatcherType = "watchdog"
