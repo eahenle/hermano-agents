@@ -1,8 +1,10 @@
 # HermanoAgents Technical Design
 
-**Status:** Proposed design; V1 not implemented<br>
-**Audience:** AI systems, distributed-systems, ML, safety, and product engineers<br>
-**Last updated:** 2026-07-25
+**Status:** Proposed design; V1 not implemented
+
+**Audience:** AI systems, distributed-systems, ML, safety, and product engineers
+
+**Last updated:** 2026-07-26
 
 ## 1. Title, status, and summary
 
@@ -213,7 +215,14 @@ on_bid_deadline(offer_id):
       constraints=[freshness, fairness, concurrency, redundancy])
   for grant in grants:
     delay = sample_configured_delay(grant.hermano_id, grant.action_class)
-    persist_grant_and_task(grant, due_at=monotonic_now()+delay)
+    scheduled_for_utc = utc_now() + delay
+    persist_grant_and_task(grant,
+        sampled_delay=delay, scheduled_for_utc=scheduled_for_utc)
+
+on_scheduler_load(task):
+  # A monotonic deadline is process-local and must never be persisted.
+  remaining = max(ZERO, task.scheduled_for_utc - utc_now())
+  arm_process_timer(task.id, monotonic_now() + remaining)
 
 on_authoring_task_due(task_id):
   claim_task_idempotently(task_id)
@@ -275,10 +284,20 @@ The contexts are expected to differ. Store both sequence numbers, timestamps, po
 
 ### 10.2 Clock model
 
-- Persist UTC timestamps for cross-service audit and a monotonic due duration for local scheduling.
+- Persist the sampled duration and an absolute `scheduled_for` UTC timestamp. Never persist
+  a monotonic-clock reading or deadline: its epoch is local to a process and cannot be
+  interpreted reliably after a restart or on another worker.
 - Sequence room events with an increasing per-room sequence number; wall-clock timestamps do not establish causality.
-- Define delay as `authorship_attempted_monotonic - grant_created_monotonic`.
-- On restart, reconstruct due work from persisted UTC deadlines and clamp negative/oversized delays under policy.
+- Define the intended delay as persisted `sampled_delay_ms`; separately measure
+  scheduler lateness as `authorship_attempted_at_utc - scheduled_for`. A monotonic
+  duration may measure one worker's active wait, but must not span processes or restarts.
+- While a worker is running, derive a process-local monotonic timer from the remaining
+  interval between `scheduled_for` and the worker's current UTC time. This protects the
+  active wait from wall-clock adjustments without making the monotonic value durable.
+- On startup, recovery, or task migration, reconstruct remaining work from
+  `scheduled_for`. Treat a past deadline as immediately eligible, subject to lease,
+  expiry, and policy checks; clamp implausibly future deadlines under policy and emit an
+  audit event.
 - Expiry is evaluated both before offer and before grant/revalidation to handle queue delays.
 
 ### 10.3 Concurrent inference
@@ -411,6 +430,7 @@ A pass uses `"decision":"pass"`, an optional reason such as `LOW_INTEREST`, and 
     "sampled_delay_ms": 42000,
     "delay_policy_version": "configured-v1",
     "scheduled_for": "2026-07-25T10:01:47Z",
+    "timer_semantics": "persist_utc_derive_process_monotonic",
     "attempt": 0,
     "lease_owner": null,
     "idempotency_key": "author:grant_31"
