@@ -1,0 +1,8 @@
+{
+  "config": {
+    // Prose and schema tables are kept readable as source rather than hard-wrapped.
+    "MD013": false,
+    // Accept standard compact Markdown table delimiters (for example, |---|---|).
+    "MD060": false
+  }
+}
