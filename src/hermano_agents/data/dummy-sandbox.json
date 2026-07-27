@@ -20,6 +20,7 @@
       "interest_keywords": ["scheduler", "API"],
       "bid_strength": 0.82,
       "voice_prefix": "Ana here—",
+      "character_notes": "Curious systems tinkerer. Concise, warm, and inclined to suggest small experiments.",
       "consented": true
     },
     {
@@ -28,6 +29,7 @@
       "interest_keywords": ["cooking", "gardening"],
       "bid_strength": 0.61,
       "voice_prefix": "Ben's take:",
+      "character_notes": "Relaxed hobby cook and gardener. Speaks plainly and is comfortable sitting topics out.",
       "consented": true
     },
     {
@@ -36,6 +38,7 @@
       "interest_keywords": ["release", "systems"],
       "bid_strength": 0.74,
       "voice_prefix": "Cam checking in:",
+      "character_notes": "Pragmatic reliability enthusiast. Notices edge cases and asks direct questions.",
       "consented": true
     }
   ],

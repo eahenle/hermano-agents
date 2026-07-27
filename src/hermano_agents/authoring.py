@@ -17,6 +17,7 @@ from hermano_agents.coordination import (
     ContextReference,
     CoordinationService,
     DelaySampler,
+    Offer,
     OfferKind,
 )
 from hermano_agents.event_log import (
@@ -25,6 +26,8 @@ from hermano_agents.event_log import (
     RoomSnapshot,
     SQLiteRoomEventLog,
 )
+from hermano_agents.policy import PolicyRegistry
+from hermano_agents.scout_events import ScoutEventTransitionService
 
 
 class InvalidAuthoringTransition(RuntimeError):
@@ -115,6 +118,7 @@ class AuthoringService:
         consent_version: str,
         delay_sampler: DelaySampler,
         maximum_grants_per_offer: int = 2,
+        policy_registry: PolicyRegistry,
     ) -> None:
         if not policy_version.strip() or not consent_version.strip():
             raise ValueError("policy_version and consent_version must not be blank")
@@ -122,6 +126,7 @@ class AuthoringService:
         self._clock = clock
         self._policy_version = policy_version
         self._consent_version = consent_version
+        self._policy_registry = policy_registry
         self._coordination = CoordinationService(
             event_log,
             clock,
@@ -129,6 +134,14 @@ class AuthoringService:
             consent_version=consent_version,
             delay_sampler=delay_sampler,
             maximum_grants_per_offer=maximum_grants_per_offer,
+            policy_registry=policy_registry,
+        )
+        self._scout_events = ScoutEventTransitionService(
+            event_log,
+            clock,
+            policy_version=policy_version,
+            consent_version=consent_version,
+            policy_registry=policy_registry,
         )
 
     def claim_due_task(
@@ -156,6 +169,7 @@ class AuthoringService:
 
         offer, allocation, grant = self._coordination.grant_for_task(room_id, task_id)
         self._require_versions(allocation.policy_version, allocation.consent_version)
+        self._require_consent(room_id, grant.hermano_id)
         now = self._clock.now()
         if now < grant.task.scheduled_for:
             raise InvalidAuthoringTransition("authoring task is not due")
@@ -241,8 +255,15 @@ class AuthoringService:
 
         offer, allocation, grant = self._coordination.grant_for_task(room_id, task_id)
         self._require_versions(allocation.policy_version, allocation.consent_version)
-        if offer.kind == OfferKind.NEW_THREAD and decision == RevalidationAction.REPLY:
-            raise InvalidAuthoringTransition("new-thread offers cannot revalidate as replies")
+        self._require_consent(room_id, grant.hermano_id)
+        self._require_offer_sources(room_id, offer)
+        if offer.kind == OfferKind.NEW_THREAD and decision in {
+            RevalidationAction.REPLY,
+            RevalidationAction.REACT,
+        }:
+            raise InvalidAuthoringTransition(
+                "new-thread offers cannot revalidate as replies or reactions"
+            )
         bid = next(
             bid
             for bid in self._coordination.bids_for_offer(room_id, offer.offer_id)
@@ -326,6 +347,7 @@ class AuthoringService:
 
         _, allocation, grant = self._coordination.grant_for_task(room_id, task_id)
         self._require_versions(allocation.policy_version, allocation.consent_version)
+        self._require_consent(room_id, grant.hermano_id)
         revalidation = self._latest_revalidation(room_id, task_id)
         if revalidation is None or revalidation.prepared_generation is None:
             raise InvalidAuthoringTransition(
@@ -376,6 +398,12 @@ class AuthoringService:
     def get_generation(self, room_id: str, generation_id: str) -> InFlightGeneration:
         return self._find_generation(room_id, generation_id)
 
+    def get_revalidation(self, room_id: str, task_id: str) -> Revalidation:
+        revalidation = self._latest_revalidation(room_id, task_id)
+        if revalidation is None:
+            raise KeyError(f"task {task_id!r} has no revalidation in room {room_id!r}")
+        return revalidation
+
     def _task_events(self, room_id: str, task_id: str) -> tuple[RoomEvent, ...]:
         return self._event_log.events(room_id, aggregate_id=task_id)
 
@@ -408,6 +436,27 @@ class AuthoringService:
         if policy_version != self._policy_version or consent_version != self._consent_version:
             raise InvalidAuthoringTransition(
                 "authoring policy and consent versions must match the grant"
+            )
+
+    def _require_consent(self, room_id: str, hermano_id: str) -> None:
+        self._policy_registry.require_consent(
+            room_id,
+            hermano_id,
+            self._consent_version,
+            purpose="simulation",
+        )
+
+    def _require_offer_sources(self, room_id: str, offer: Offer) -> None:
+        if offer.event_id is None:
+            return
+        scout_event = self._scout_events.get(room_id, offer.event_id)
+        for source in scout_event.observation.source_refs:
+            self._policy_registry.require_source(
+                room_id,
+                source.authorization_id,
+                self._policy_version,
+                purpose="scout_ingestion",
+                sensitivity=scout_event.observation.sensitivity,
             )
 
     @staticmethod

@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hermano-agents.local/schemas/sandbox-result.v1.schema.json",
+  "title": "HermanoAgents Sandbox Result v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "room_id",
+    "event_count",
+    "bid_decisions",
+    "messages",
+    "reactions"
+  ],
+  "properties": {
+    "schema_version": {"const": "hermano.sandbox-result.v1"},
+    "room_id": {"type": "string", "minLength": 1},
+    "event_count": {"type": "integer", "minimum": 0},
+    "bid_decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["hermano_id", "decision", "strength"],
+        "properties": {
+          "hermano_id": {"type": "string", "minLength": 1},
+          "decision": {"type": "string", "minLength": 1},
+          "strength": {"type": ["number", "null"]}
+        }
+      }
+    },
+    "messages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "seq",
+          "message_id",
+          "hermano_id",
+          "text",
+          "context_provenance"
+        ],
+        "properties": {
+          "seq": {"type": "integer", "minimum": 1},
+          "message_id": {"type": "string", "minLength": 1},
+          "hermano_id": {"type": "string", "minLength": 1},
+          "text": {"type": "string", "minLength": 1},
+          "context_provenance": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1}
+          }
+        }
+      }
+    },
+    "reactions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "seq",
+          "reaction_id",
+          "hermano_id",
+          "target_message_id",
+          "reaction"
+        ],
+        "properties": {
+          "seq": {"type": "integer", "minimum": 1},
+          "reaction_id": {"type": "string", "minLength": 1},
+          "hermano_id": {"type": "string", "minLength": 1},
+          "target_message_id": {"type": "string", "minLength": 1},
+          "reaction": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "timeline": {
+      "type": "array",
+      "items": {"type": "object"}
+    }
+  }
+}

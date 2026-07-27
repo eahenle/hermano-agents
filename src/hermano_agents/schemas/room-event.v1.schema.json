@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hermano-agents.local/schemas/room-event.v1.schema.json",
+  "title": "HermanoAgents Room Event v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "event_id",
+    "room_id",
+    "seq",
+    "kind",
+    "aggregate_id",
+    "occurred_at",
+    "payload",
+    "policy_version",
+    "consent_version",
+    "idempotency_key"
+  ],
+  "properties": {
+    "schema_version": {"const": "hermano.room-event.v1"},
+    "event_id": {"type": "string", "minLength": 1},
+    "room_id": {"type": "string", "minLength": 1},
+    "seq": {"type": "integer", "minimum": 1},
+    "kind": {"type": "string", "minLength": 1},
+    "aggregate_id": {"type": "string", "minLength": 1},
+    "occurred_at": {"type": "string", "format": "date-time"},
+    "payload": {"type": "object"},
+    "policy_version": {"type": "string", "minLength": 1},
+    "consent_version": {"type": "string", "minLength": 1},
+    "idempotency_key": {"type": "string", "minLength": 1}
+  }
+}

@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from hermano_agents.authoring import AuthoringService, InFlightGeneration
+from hermano_agents.authoring import (
+    AuthoringService,
+    InFlightGeneration,
+    RevalidationAction,
+)
 from hermano_agents.chat import (
     ChatService,
     CommittedMessage,
+    CommittedReaction,
     OutputClaim,
     OutputClaimKind,
 )
@@ -26,11 +32,18 @@ from hermano_agents.coordination import (
 )
 from hermano_agents.dummy_model import DummyPersona, DummyPersonaModel
 from hermano_agents.event_log import RoomEvent, SQLiteRoomEventLog
+from hermano_agents.policy import PolicyRegistry
 from hermano_agents.scout_events import (
     Claim,
     ScoutEventTransitionService,
     ScoutObservation,
     SourceReference,
+)
+from hermano_agents.wire import (
+    SANDBOX_RESULT_WIRE_VERSION,
+    SYNTHETIC_TRANSCRIPT_TURN_WIRE_VERSION,
+    WireContract,
+    validate_wire_document,
 )
 
 
@@ -60,6 +73,8 @@ class DummyScenario:
     followup_text: str | None = None
     closing_message_id: str | None = None
     closing_text: str | None = None
+    closing_reaction_hermano_id: str | None = None
+    closing_reaction: str | None = None
 
     def __post_init__(self) -> None:
         if self.mode != "fictional_sandbox":
@@ -92,17 +107,28 @@ class DummyScenario:
             raise ValueError("followup_message_id and followup_text must be provided together")
         if bool(self.closing_message_id) != bool(self.closing_text):
             raise ValueError("closing_message_id and closing_text must be provided together")
+        if bool(self.closing_reaction_hermano_id) != bool(self.closing_reaction):
+            raise ValueError(
+                "closing_reaction_hermano_id and closing_reaction must be provided together"
+            )
+        if self.closing_reaction_hermano_id and not self.closing_message_id:
+            raise ValueError("a closing reaction requires a closing message")
+        persona_ids = {persona.hermano_id for persona in self.personas}
+        if self.closing_reaction_hermano_id and self.closing_reaction_hermano_id not in persona_ids:
+            raise ValueError("closing reaction Hermano must be a configured persona")
 
 
 @dataclass(frozen=True)
 class SandboxResult:
     room_id: str
     messages: tuple[CommittedMessage, ...]
+    reactions: tuple[CommittedReaction, ...]
     events: tuple[RoomEvent, ...]
     bids: tuple[Bid, ...]
 
     def as_dict(self, *, include_timeline: bool = False) -> dict[str, Any]:
         result: dict[str, Any] = {
+            "schema_version": SANDBOX_RESULT_WIRE_VERSION,
             "room_id": self.room_id,
             "event_count": len(self.events),
             "bid_decisions": [
@@ -127,10 +153,78 @@ class SandboxResult:
                 }
                 for message in self.messages
             ],
+            "reactions": [
+                {
+                    "seq": reaction.seq,
+                    "reaction_id": reaction.reaction_id,
+                    "hermano_id": reaction.hermano_id,
+                    "target_message_id": reaction.target_message_id,
+                    "reaction": reaction.reaction,
+                }
+                for reaction in self.reactions
+            ],
         }
         if include_timeline:
             result["timeline"] = [event.as_dict() for event in self.events]
+        validate_wire_document(result, WireContract.SANDBOX_RESULT_V1)
         return result
+
+
+def export_synthetic_transcript_jsonl(
+    result: SandboxResult,
+    scenario: DummyScenario,
+    *,
+    source_type: str = "deterministic_fixture",
+) -> str:
+    """Export a clean, explicitly fictional message/reaction corpus."""
+
+    display_names = {persona.hermano_id: persona.display_name for persona in scenario.personas}
+    if scenario.trigger_author_id and scenario.trigger_author_name:
+        display_names[scenario.trigger_author_id] = scenario.trigger_author_name
+    records: list[dict[str, Any]] = []
+    for message in result.messages:
+        records.append(
+            {
+                "schema_version": SYNTHETIC_TRANSCRIPT_TURN_WIRE_VERSION,
+                "mode": "fictional_sandbox",
+                "source_type": source_type,
+                "room_id": message.room_id,
+                "seq": message.seq,
+                "kind": "message",
+                "author_id": message.hermano_id,
+                "author_name": display_names.get(message.hermano_id, message.hermano_id),
+                "text": message.text,
+                "emitted_at": message.emitted_at.isoformat(),
+                "thread_id": message.thread_id,
+                "reply_to_message_id": message.reply_to_message_id,
+                "provenance_ids": [
+                    claim.provenance_id
+                    for claim in message.claims
+                    if claim.provenance_id is not None
+                ],
+            }
+        )
+    for reaction in result.reactions:
+        records.append(
+            {
+                "schema_version": SYNTHETIC_TRANSCRIPT_TURN_WIRE_VERSION,
+                "mode": "fictional_sandbox",
+                "source_type": source_type,
+                "room_id": reaction.room_id,
+                "seq": reaction.seq,
+                "kind": "reaction",
+                "author_id": reaction.hermano_id,
+                "author_name": display_names.get(reaction.hermano_id, reaction.hermano_id),
+                "reaction": reaction.reaction,
+                "emitted_at": reaction.emitted_at.isoformat(),
+                "thread_id": reaction.thread_id,
+                "target_message_id": reaction.target_message_id,
+            }
+        )
+    ordered = sorted(records, key=lambda item: item["seq"])
+    for record in ordered:
+        validate_wire_document(record, WireContract.SYNTHETIC_TRANSCRIPT_TURN_V1)
+    return "\n".join(json.dumps(record, sort_keys=True, ensure_ascii=False) for record in ordered)
 
 
 class DummySandboxRunner:
@@ -139,6 +233,7 @@ class DummySandboxRunner:
         scenario: DummyScenario,
         *,
         database: str | Path = ":memory:",
+        model_factory: Callable[[DummyPersona], object] | None = None,
     ) -> None:
         self.scenario = scenario
         self.event_log = SQLiteRoomEventLog(database)
@@ -149,9 +244,33 @@ class DummySandboxRunner:
             seed=scenario.delay_seed,
             policy_version="dummy-configured-v1",
         )
+        self.policy_registry = PolicyRegistry(self.event_log, self.clock)
+        for persona in scenario.personas:
+            self.policy_registry.grant_consent(
+                scenario.room_id,
+                hermano_id=persona.hermano_id,
+                consent_version=scenario.consent_version,
+                purposes=("simulation",),
+                data_categories=("fictional_persona",),
+                audiences=("fictional_sandbox",),
+                idempotency_key=f"demo:policy:consent:{persona.hermano_id}",
+            )
+        for authorization_id in {
+            source.authorization_id for source in scenario.observation.source_refs
+        }:
+            self.policy_registry.authorize_source(
+                scenario.room_id,
+                authorization_id=authorization_id,
+                policy_version=scenario.policy_version,
+                purposes=("scout_ingestion",),
+                sensitivities=(scenario.observation.sensitivity,),
+                expires_at=scenario.observation.expires_at,
+                idempotency_key=f"demo:policy:source:{authorization_id}",
+            )
         common = {
             "policy_version": scenario.policy_version,
             "consent_version": scenario.consent_version,
+            "policy_registry": self.policy_registry,
         }
         self.scout = ScoutEventTransitionService(self.event_log, self.clock, **common)
         self.coordination = CoordinationService(
@@ -175,9 +294,8 @@ class DummySandboxRunner:
             maximum_grants_per_offer=scenario.maximum_grants,
             **common,
         )
-        self.models = {
-            persona.hermano_id: DummyPersonaModel(persona) for persona in scenario.personas
-        }
+        create_model = model_factory or DummyPersonaModel
+        self.models = {persona.hermano_id: create_model(persona) for persona in scenario.personas}
 
     def close(self) -> None:
         self.event_log.close()
@@ -191,6 +309,7 @@ class DummySandboxRunner:
     def run(self) -> SandboxResult:
         scenario = self.scenario
         messages: list[CommittedMessage] = []
+        reactions: list[CommittedReaction] = []
         if scenario.offer_kind == OfferKind.NEW_THREAD:
             observed = self.scout.observe(
                 scenario.room_id,
@@ -300,21 +419,98 @@ class DummySandboxRunner:
             if scenario.closing_message_id:
                 assert scenario.closing_text is not None
                 self.clock.advance(timedelta(seconds=2))
-                messages.append(
-                    self._commit_human_message(
-                        message_id=scenario.closing_message_id,
-                        text=scenario.closing_text,
-                        idempotency_key="demo:closing",
-                        reply_to_message_id=followup_responses[-1].message_id,
-                    )
+                closing = self._commit_human_message(
+                    message_id=scenario.closing_message_id,
+                    text=scenario.closing_text,
+                    idempotency_key="demo:closing",
+                    reply_to_message_id=followup_responses[-1].message_id,
                 )
+                messages.append(closing)
+                if scenario.closing_reaction_hermano_id:
+                    reaction, reaction_bid = self._commit_closing_reaction(closing)
+                    reactions.append(reaction)
+                    bids.append(reaction_bid)
 
         return SandboxResult(
             room_id=scenario.room_id,
             messages=tuple(messages),
+            reactions=tuple(reactions),
             events=self.event_log.events(scenario.room_id),
             bids=tuple(bids),
         )
+
+    def _commit_closing_reaction(
+        self,
+        closing: CommittedMessage,
+    ) -> tuple[CommittedReaction, Bid]:
+        scenario = self.scenario
+        assert scenario.thread_id is not None
+        assert scenario.closing_reaction_hermano_id is not None
+        assert scenario.closing_reaction is not None
+        hermano_id = scenario.closing_reaction_hermano_id
+        self.clock.advance(timedelta(seconds=1))
+        offer = self.coordination.create_reactive_offer(
+            scenario.room_id,
+            trigger_message_id=closing.message_id,
+            thread_id=scenario.thread_id,
+            recipient_ids=(hermano_id,),
+            bid_window=timedelta(milliseconds=scenario.bid_window_ms),
+            cooldown=timedelta(milliseconds=scenario.cooldown_ms),
+            room_gate_reason_codes=("ACKNOWLEDGEMENT", "ACTIVE_THREAD"),
+            idempotency_key="demo:reaction:offer",
+        )
+        output = self.models[hermano_id].decide_reaction_bid()
+        self.clock.advance(timedelta(milliseconds=10))
+        bid = self.coordination.record_bid(
+            scenario.room_id,
+            offer.offer_id,
+            hermano_id=hermano_id,
+            decision=output.decision,
+            action_class=output.action_class,
+            strength=output.strength,
+            reason_codes=output.reason_codes,
+            coarse_intent=output.coarse_intent,
+            redundancy_key=output.redundancy_key,
+            idempotency_key=f"demo:reaction:bid:{hermano_id}",
+        )
+        self.clock.set(offer.bid_deadline)
+        allocation = self.coordination.allocate(
+            scenario.room_id,
+            offer.offer_id,
+            selected_bid_ids=(bid.bid_id,),
+            grant_ttl=timedelta(milliseconds=scenario.grant_ttl_ms),
+            allocation_reason_codes=("FRESH", "CAPACITY_AVAILABLE"),
+            idempotency_key="demo:reaction:allocation",
+        )
+        grant = allocation.grants[0]
+        if self.clock.now() < grant.task.scheduled_for:
+            self.clock.set(grant.task.scheduled_for)
+        worker_id = f"dummy-worker:{hermano_id}"
+        claim = self.authoring.claim_due_task(
+            scenario.room_id,
+            grant.task.task_id,
+            worker_id=worker_id,
+            lease_duration=timedelta(minutes=5),
+            idempotency_key=f"demo:reaction:claim:{hermano_id}",
+        )
+        self.authoring.revalidate(
+            scenario.room_id,
+            claim.task_id,
+            worker_id=worker_id,
+            decision=RevalidationAction.REACT,
+            reason_codes=("LIGHTWEIGHT_ACKNOWLEDGEMENT",),
+            target_thread_id=scenario.thread_id,
+            target_message_id=closing.message_id,
+            reaction=scenario.closing_reaction,
+            idempotency_key=f"demo:reaction:revalidate:{hermano_id}",
+        )
+        self.clock.advance(timedelta(milliseconds=1))
+        reaction = self.chat.commit_reaction(
+            scenario.room_id,
+            claim.task_id,
+            idempotency_key=f"demo:reaction:commit:{hermano_id}",
+        )
+        return reaction, bid
 
     def _record_bids(
         self,
@@ -550,6 +746,10 @@ def load_dummy_scenario(path: str | Path) -> DummyScenario:
                 bid_strength=persona["bid_strength"],
                 voice_prefix=persona["voice_prefix"],
                 consented=persona["consented"],
+                character_notes=persona.get(
+                    "character_notes",
+                    "A fictional group-chat participant with no real-person source.",
+                ),
             )
             for persona in data["personas"]
         ),
@@ -577,4 +777,6 @@ def load_dummy_scenario(path: str | Path) -> DummyScenario:
         followup_text=data.get("thread", {}).get("followup_text"),
         closing_message_id=data.get("thread", {}).get("closing_message_id"),
         closing_text=data.get("thread", {}).get("closing_text"),
+        closing_reaction_hermano_id=data.get("thread", {}).get("closing_reaction_hermano_id"),
+        closing_reaction=data.get("thread", {}).get("closing_reaction"),
     )

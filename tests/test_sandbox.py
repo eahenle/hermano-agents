@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import unittest
 from pathlib import Path
 
@@ -8,6 +9,7 @@ from hermano_agents import (
     DummyPersona,
     DummyPersonaModel,
     DummySandboxRunner,
+    export_synthetic_transcript_jsonl,
     load_dummy_scenario,
 )
 
@@ -87,6 +89,24 @@ class DummySandboxTest(unittest.TestCase):
         self.assertIn("timeline", exported)
         self.assertEqual(exported["event_count"], len(exported["timeline"]))
 
+    def test_clean_transcript_export_is_explicitly_fictional(self) -> None:
+        scenario = load_dummy_scenario(REACTIVE_SCENARIO_PATH)
+        with DummySandboxRunner(scenario) as runner:
+            result = runner.run()
+        records = [
+            json.loads(line)
+            for line in export_synthetic_transcript_jsonl(result, scenario).splitlines()
+        ]
+
+        self.assertEqual(len(records), len(result.messages) + len(result.reactions))
+        self.assertEqual(
+            [record["seq"] for record in records], sorted(record["seq"] for record in records)
+        )
+        self.assertTrue(all(record["mode"] == "fictional_sandbox" for record in records))
+        self.assertTrue(all(record["source_type"] == "deterministic_fixture" for record in records))
+        self.assertEqual(records[0]["author_name"], "Riley")
+        self.assertEqual(records[-1]["kind"], "reaction")
+
     def test_reactive_runner_allows_crossed_thread_replies(self) -> None:
         scenario = load_dummy_scenario(REACTIVE_SCENARIO_PATH)
         with DummySandboxRunner(scenario) as runner:
@@ -123,6 +143,19 @@ class DummySandboxTest(unittest.TestCase):
         )
         self.assertIn("retries cannot duplicate work", result.messages[4].text)
         self.assertTrue(result.messages[-1].text.endswith("Thanks."))
+        self.assertEqual(len(result.events), 32)
+        self.assertEqual(
+            [
+                (
+                    reaction.seq,
+                    reaction.hermano_id,
+                    reaction.target_message_id,
+                    reaction.reaction,
+                )
+                for reaction in result.reactions
+            ],
+            [(32, "hermano_cam", "message_riley_closing", "🎉")],
+        )
 
 
 if __name__ == "__main__":

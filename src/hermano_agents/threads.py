@@ -21,6 +21,7 @@ class ConversationThread:
     label: str
     opened_by_message_id: str
     message_ids: tuple[str, ...]
+    reaction_ids: tuple[str, ...]
     related_event_ids: tuple[str, ...]
     last_activity_at: datetime
     version: int
@@ -33,24 +34,43 @@ class ThreadProjectionService:
         self._event_log = event_log
 
     def all(self, room_id: str) -> tuple[ConversationThread, ...]:
-        grouped: dict[str, list[dict[str, object]]] = {}
+        grouped: dict[str, dict[str, list[dict[str, object]]]] = {}
         for event in self._event_log.events(room_id):
-            if event.kind != "chat.message_committed":
+            if event.kind not in {
+                "chat.message_committed",
+                "chat.reaction_committed",
+            }:
                 continue
             thread_id = event.payload.get("thread_id")
             if not thread_id:
                 continue
-            grouped.setdefault(str(thread_id), []).append(
-                {
-                    "message_id": event.payload["message_id"],
-                    "text": event.payload["text"],
-                    "emitted_at": event.payload["emitted_at"],
-                    "related_event_id": event.payload.get("related_event_id"),
-                }
+            thread_events = grouped.setdefault(
+                str(thread_id),
+                {"messages": [], "reactions": []},
             )
+            if event.kind == "chat.message_committed":
+                thread_events["messages"].append(
+                    {
+                        "message_id": event.payload["message_id"],
+                        "text": event.payload["text"],
+                        "emitted_at": event.payload["emitted_at"],
+                        "related_event_id": event.payload.get("related_event_id"),
+                    }
+                )
+            else:
+                thread_events["reactions"].append(
+                    {
+                        "reaction_id": event.payload["reaction_id"],
+                        "emitted_at": event.payload["emitted_at"],
+                    }
+                )
 
         projections = []
-        for thread_id, messages in grouped.items():
+        for thread_id, thread_events in grouped.items():
+            messages = thread_events["messages"]
+            reactions = thread_events["reactions"]
+            if not messages:
+                continue
             first = messages[0]
             related_event_ids = tuple(
                 dict.fromkeys(
@@ -67,9 +87,18 @@ class ThreadProjectionService:
                     label=_thread_label(str(first["text"])),
                     opened_by_message_id=str(first["message_id"]),
                     message_ids=tuple(str(message["message_id"]) for message in messages),
+                    reaction_ids=tuple(str(reaction["reaction_id"]) for reaction in reactions),
                     related_event_ids=related_event_ids,
-                    last_activity_at=datetime.fromisoformat(str(messages[-1]["emitted_at"])),
-                    version=len(messages),
+                    last_activity_at=max(
+                        [
+                            datetime.fromisoformat(str(messages[-1]["emitted_at"])),
+                            *(
+                                datetime.fromisoformat(str(reaction["emitted_at"]))
+                                for reaction in reactions
+                            ),
+                        ]
+                    ),
+                    version=len(messages) + len(reactions),
                 )
             )
         return tuple(

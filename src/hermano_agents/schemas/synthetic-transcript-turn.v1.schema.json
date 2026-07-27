@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hermano-agents.local/schemas/synthetic-transcript-turn.v1.schema.json",
+  "title": "HermanoAgents synthetic transcript turn v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "mode",
+    "source_type",
+    "room_id",
+    "seq",
+    "kind",
+    "author_id",
+    "author_name",
+    "emitted_at",
+    "thread_id"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "hermano.synthetic-transcript-turn.v1"
+    },
+    "mode": {
+      "const": "fictional_sandbox"
+    },
+    "source_type": {
+      "type": "string",
+      "enum": [
+        "deterministic_fixture",
+        "hermano_generated",
+        "human_constructed_fiction",
+        "model_distilled",
+        "external_roleplay"
+      ]
+    },
+    "room_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["message", "reaction"]
+    },
+    "author_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "author_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reaction": {
+      "type": "string",
+      "minLength": 1
+    },
+    "emitted_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "thread_id": {
+      "type": ["string", "null"]
+    },
+    "reply_to_message_id": {
+      "type": ["string", "null"]
+    },
+    "target_message_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "provenance_ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}

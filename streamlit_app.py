@@ -4,11 +4,32 @@
 from __future__ import annotations
 
 import html
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
 import streamlit as st
 
-from hermano_agents.playback import Playback, PlaybackMessage, build_playback
+from hermano_agents.codex_model import (
+    CodexModelConfig,
+    CodexPersonaModel,
+    CodexStructuredClient,
+)
+from hermano_agents.live_chat import (
+    LiveBot,
+    LiveBotResult,
+    LiveChatAgent,
+    LiveChatMessage,
+    select_bot_followup,
+    select_room_result,
+)
+from hermano_agents.playback import (
+    Playback,
+    PlaybackMessage,
+    PlaybackReaction,
+    build_playback,
+)
 from hermano_agents.sandbox import DummySandboxRunner, load_dummy_scenario
 
 DATA_DIRECTORY = Path(__file__).parent / "src" / "hermano_agents" / "data"
@@ -17,19 +38,67 @@ SCENARIO_PATHS = {
     "Ongoing thread": DATA_DIRECTORY / "dummy-reactive-sandbox.json",
 }
 AVATAR_COLORS = {
+    "human_you": "#F0B232",
+    "bot_a": "#5865F2",
+    "bot_b": "#EB459E",
     "hermano_ana": "#5865F2",
     "hermano_ben": "#3BA55D",
     "hermano_cam": "#EB459E",
 }
+LIVE_BOTS = (
+    LiveBot(
+        bot_id="bot_a",
+        display_name="Bot A",
+        character_notes=(
+            "You are the Scout: imaginative, warm, and socially curious. You look for surprising "
+            "possibilities, human texture, and small playful experiments. Your voice is informal "
+            "and vivid; you often ask one pointed question. Do not turn ideas into risk registers, "
+            "budgets, or process checklists unless explicitly asked. Join selectively: curiosity "
+            "is your reason to speak, not mere competence."
+        ),
+    ),
+    LiveBot(
+        bot_id="bot_b",
+        display_name="Bot B",
+        character_notes=(
+            "You are the Auditor: terse, skeptical, and operationally minded. You test assumptions, "
+            "name concrete failure modes, and prefer decision criteria over brainstorming. Lead "
+            "with the constraint or disagreement instead of encouragement. Rarely ask broad "
+            "questions; do not use cheerleading, whimsy, or emojis. Join selectively when a claim "
+            "needs pressure-testing or a practical decision is blocked."
+        ),
+    ),
+)
+DEFAULT_LIVE_REPLY_TARGET = "Room · most interested bot speaks"
+LIVE_REPLY_TARGETS = {
+    DEFAULT_LIVE_REPLY_TARGET: (),
+    "Reply directly to Bot A": ("bot_a",),
+    "Reply directly to Bot B": ("bot_b",),
+    "Ask both bots explicitly": ("bot_a", "bot_b"),
+}
 
 
-def load_playback(case: str = "New topic") -> Playback:
+def load_playback(case: str = "New topic", *, provider: str = "dummy") -> Playback:
     scenario = load_dummy_scenario(SCENARIO_PATHS[case])
-    with DummySandboxRunner(scenario) as runner:
+    model_factory = None
+    if provider == "codex":
+        config = CodexModelConfig()
+        client = CodexStructuredClient(config)
+        model_factory = partial(
+            CodexPersonaModel,
+            client=client,
+            model_version=config.model,
+        )
+    elif provider != "dummy":
+        raise ValueError(f"unknown playback provider {provider!r}")
+    with DummySandboxRunner(scenario, model_factory=model_factory) as runner:
         return build_playback(runner.run(), scenario)
 
 
-def message_markup(message: PlaybackMessage) -> str:
+def message_markup(
+    message: PlaybackMessage,
+    reactions: tuple[PlaybackReaction, ...] = (),
+) -> str:
     color = AVATAR_COLORS.get(message.hermano_id, "#5865F2")
     provenance = "".join(
         f'<span class="provenance-pill">✓ {html.escape(identifier)}</span>'
@@ -42,6 +111,16 @@ def message_markup(message: PlaybackMessage) -> str:
             f"{html.escape(message.reply_to_display_name or message.reply_to_message_id)}"
             f" · {html.escape(message.thread_id or 'thread')}</div>"
         )
+    reaction_markup = "".join(
+        '<span class="reaction-pill">'
+        f"{html.escape(reaction.reaction)} "
+        f"<span>{html.escape(reaction.display_name)}</span>"
+        "</span>"
+        for reaction in reactions
+    )
+    reaction_row = (
+        f'<div class="message-reactions">{reaction_markup}</div>' if reaction_markup else ""
+    )
     return (
         f'<article class="discord-message">'
         f'<div class="avatar" style="background:{color}">'
@@ -57,13 +136,17 @@ def message_markup(message: PlaybackMessage) -> str:
         "</div>"
         f'<div class="message-text">{html.escape(message.text)}</div>'
         f'<div class="provenance-row">{provenance}</div>'
+        f"{reaction_row}"
         "</div>"
         "</article>"
     )
 
 
-def render_message(message: PlaybackMessage) -> None:
-    st.markdown(message_markup(message), unsafe_allow_html=True)
+def render_message(
+    message: PlaybackMessage,
+    reactions: tuple[PlaybackReaction, ...] = (),
+) -> None:
+    st.markdown(message_markup(message, reactions), unsafe_allow_html=True)
 
 
 def render_sidebar(playback: Playback) -> None:
@@ -124,6 +207,363 @@ def render_sidebar(playback: Playback) -> None:
             )
 
 
+def live_message_markup(
+    message: LiveChatMessage,
+    history: tuple[LiveChatMessage, ...] = (),
+) -> str:
+    color = AVATAR_COLORS.get(message.author_id, "#5865F2")
+    avatar_label = {
+        "human_you": "Y",
+        "bot_a": "A",
+        "bot_b": "B",
+    }.get(message.author_id, message.author_name[0].upper())
+    reply_context = ""
+    if message.reply_to_id:
+        replied_to = next(
+            (item for item in history if item.message_id == message.reply_to_id),
+            None,
+        )
+        if replied_to:
+            excerpt = replied_to.text if len(replied_to.text) <= 72 else f"{replied_to.text[:69]}…"
+            reply_context = (
+                '<div class="reply-context">↳ replying to '
+                f"{html.escape(replied_to.author_name)} · "
+                f"{html.escape(excerpt)}</div>"
+            )
+            other_addressees = [
+                {"human_you": "You", "bot_a": "Bot A", "bot_b": "Bot B"}.get(target, target)
+                for target in message.addressed_to
+                if target != replied_to.author_id
+            ]
+            if other_addressees:
+                reply_context = reply_context.replace(
+                    "</div>",
+                    f" · asks {html.escape(' and '.join(other_addressees))}</div>",
+                )
+    elif message.addressed_to:
+        names = [
+            {"human_you": "You", "bot_a": "Bot A", "bot_b": "Bot B"}.get(target, target)
+            for target in message.addressed_to
+        ]
+        reply_context = (
+            f'<div class="reply-context">→ addressed to {html.escape(" and ".join(names))}</div>'
+        )
+    return (
+        '<article class="discord-message">'
+        f'<div class="avatar" style="background:{color}">'
+        f"{html.escape(avatar_label)}"
+        "</div>"
+        '<div class="message-body">'
+        f"{reply_context}"
+        '<div class="message-meta">'
+        f'<span class="author">{html.escape(message.author_name)}</span>'
+        '<span class="timestamp">'
+        f"{message.emitted_at.strftime('%-I:%M:%S %p')} UTC"
+        "</span>"
+        "</div>"
+        f'<div class="message-text">{html.escape(message.text)}</div>'
+        "</div>"
+        "</article>"
+    )
+
+
+def render_live_sidebar() -> None:
+    members = (
+        ("human_you", "You", "here now"),
+        ("bot_a", "Bot A", "Scout · curious explorer"),
+        ("bot_b", "Bot B", "Auditor · skeptical operator"),
+    )
+    with st.sidebar:
+        st.markdown(
+            """
+            <div class="server-header">
+              <div class="server-icon">H</div>
+              <div>
+                <div class="server-name">Hermano Lab</div>
+                <div class="server-subtitle">Three-person live room</div>
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        st.markdown('<div class="sidebar-label">TEXT CHANNELS</div>', unsafe_allow_html=True)
+        st.markdown(
+            '<div class="channel active"><span>#</span> live-lab</div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown('<div class="sidebar-label member-label">MEMBERS</div>', unsafe_allow_html=True)
+        for participant_id, name, status in members:
+            color = AVATAR_COLORS[participant_id]
+            avatar_label = {"human_you": "Y", "bot_a": "A", "bot_b": "B"}[participant_id]
+            st.markdown(
+                f"""
+                <div class="member">
+                  <span class="member-avatar" style="background:{color}">
+                    {avatar_label}
+                  </span>
+                  <span>
+                    <span class="member-name">{html.escape(name)}</span>
+                    <span class="member-status">{html.escape(status)}</span>
+                  </span>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+
+def _live_history() -> list[LiveChatMessage]:
+    return [
+        LiveChatMessage.from_dict(value) for value in st.session_state.get("live_chat_messages", [])
+    ]
+
+
+def _store_live_history(messages: list[LiveChatMessage]) -> None:
+    st.session_state["live_chat_messages"] = [message.as_dict() for message in messages]
+
+
+def _run_live_bot(
+    bot: LiveBot,
+    history: tuple[LiveChatMessage, ...],
+    trigger_message_id: str,
+    participation_mode: str,
+) -> LiveBotResult:
+    client = CodexStructuredClient(CodexModelConfig())
+    return LiveChatAgent(bot, client).respond(
+        history,
+        trigger_message_id=trigger_message_id,
+        participation_mode=participation_mode,
+    )
+
+
+def _latest_message_from(
+    history: list[LiveChatMessage],
+    author_id: str,
+) -> LiveChatMessage | None:
+    return next(
+        (message for message in reversed(history) if message.author_id == author_id),
+        None,
+    )
+
+
+def render_live_room() -> None:
+    render_live_sidebar()
+    st.markdown(
+        """
+        <header class="channel-header">
+          <span class="channel-hash">#</span>
+          <span class="channel-name">live-lab</span>
+          <span class="channel-divider"></span>
+          <span class="channel-topic">
+            You + Bot A + Bot B · shared live context
+          </span>
+          <span class="sandbox-badge">LIVE · SESSION ONLY</span>
+        </header>
+        """,
+        unsafe_allow_html=True,
+    )
+    left, right = st.columns([1, 4])
+    with left:
+        if st.button("Reset room", use_container_width=True):
+            st.session_state.pop("live_chat_messages", None)
+            st.session_state.pop("live_chat_notice", None)
+            st.session_state.pop("live_reply_target", None)
+            st.session_state.pop("reset_live_reply_target", None)
+            st.rerun()
+    with right:
+        st.caption(
+            "Room messages grant one floor to the most interested bot; direct replies summon only "
+            "their target; “Ask both” permits concurrent answers. A bot may selectively follow up "
+            "on the other bot. This transcript lives only in this in-memory browser session—no "
+            "database, file, cache, or automatic save."
+        )
+
+    history = _live_history()
+    if not history:
+        st.markdown(
+            """
+            <div class="quiet-state">
+              <div class="quiet-icon">You</div>
+              <div>
+                <strong>Kick off the conversation</strong>
+                <span>Your first message becomes shared context for Bot A and Bot B.</span>
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    frozen_render_history = tuple(history)
+    for message in history:
+        st.markdown(
+            live_message_markup(message, frozen_render_history),
+            unsafe_allow_html=True,
+        )
+
+    notice = st.session_state.pop("live_chat_notice", None)
+    if notice:
+        st.caption(notice)
+
+    if st.session_state.pop("reset_live_reply_target", False):
+        st.session_state["live_reply_target"] = DEFAULT_LIVE_REPLY_TARGET
+    reply_target_label = st.selectbox(
+        "Reply target",
+        tuple(LIVE_REPLY_TARGETS),
+        key="live_reply_target",
+        help=(
+            "Room selects the most interested bot. Direct replies invoke only that bot. "
+            "Choose Ask both only when you want two concurrent answers."
+        ),
+    )
+    prompt = st.chat_input("Write to the room")
+    if not prompt:
+        return
+
+    addressed_to = LIVE_REPLY_TARGETS[reply_target_label]
+    reply_to_id = None
+    if len(addressed_to) == 1:
+        replied_to = _latest_message_from(history, addressed_to[0])
+        reply_to_id = replied_to.message_id if replied_to else None
+    human_message = LiveChatMessage(
+        author_id="human_you",
+        author_name="You",
+        text=prompt,
+        emitted_at=datetime.now(timezone.utc),
+        reply_to_id=reply_to_id,
+        addressed_to=addressed_to,
+    )
+    history.append(human_message)
+    _store_live_history(history)
+    st.markdown(
+        live_message_markup(human_message, tuple(history)),
+        unsafe_allow_html=True,
+    )
+
+    if not addressed_to:
+        eligible_bots = LIVE_BOTS
+        participation_mode = "room_bid"
+    elif len(addressed_to) == 2:
+        eligible_bots = LIVE_BOTS
+        participation_mode = "explicit_both"
+    else:
+        eligible_bots = tuple(bot for bot in LIVE_BOTS if bot.bot_id in addressed_to)
+        participation_mode = "direct_reply"
+
+    placeholders = {bot.bot_id: st.empty() for bot in eligible_bots}
+    for bot in eligible_bots:
+        placeholders[bot.bot_id].caption(f"{bot.display_name} is deciding…")
+
+    frozen_history = tuple(history)
+    completed_results: list[LiveBotResult] = []
+    passes: list[str] = []
+    failures: list[str] = []
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hermano-live") as executor:
+        pending = {
+            executor.submit(
+                _run_live_bot,
+                bot,
+                frozen_history,
+                human_message.message_id,
+                participation_mode,
+            ): bot
+            for bot in eligible_bots
+        }
+        for future in as_completed(pending):
+            bot = pending[future]
+            try:
+                result = future.result()
+            except Exception as error:  # Streamlit must preserve the other bot's result.
+                failures.append(f"{bot.display_name}: {error}")
+                placeholders[bot.bot_id].error(f"{bot.display_name} could not respond.")
+                continue
+            if result.message is None:
+                passes.append(bot.display_name)
+                placeholders[bot.bot_id].caption(f"{bot.display_name} stayed quiet.")
+                continue
+            completed_results.append(result)
+
+    if participation_mode == "room_bid":
+        selected = select_room_result(completed_results)
+        primary_results = [selected] if selected else []
+        for result in completed_results:
+            if result is not selected:
+                passes.append(result.bot.display_name)
+                placeholders[result.bot.bot_id].caption(
+                    f"{result.bot.display_name} left the floor open."
+                )
+    else:
+        primary_results = completed_results
+
+    primary_messages = [
+        result.message
+        for result in primary_results
+        if result is not None and result.message is not None
+    ]
+    for message in primary_messages:
+        placeholders[message.author_id].markdown(
+            live_message_markup(message, tuple(history)),
+            unsafe_allow_html=True,
+        )
+        history.append(message)
+
+    primary_result: LiveBotResult | None = None
+    if len(primary_messages) == 1:
+        primary = primary_messages[0]
+        primary_result = next(
+            result for result in primary_results if result is not None and result.message is primary
+        )
+
+    should_offer_followup = primary_result is not None and (
+        participation_mode != "explicit_both" or primary_result.requests_other_bot_reply
+    )
+    if should_offer_followup:
+        assert primary_result is not None
+        assert primary_result.message is not None
+        primary = primary_result.message
+        followup_bot = next(bot for bot in LIVE_BOTS if bot.bot_id != primary.author_id)
+        followup_placeholder = st.empty()
+        followup_placeholder.caption(
+            f"{followup_bot.display_name} is considering {primary.author_name}'s message…"
+        )
+        try:
+            followup = _run_live_bot(
+                followup_bot,
+                tuple(history),
+                primary.message_id,
+                ("bot_direct_reply" if primary_result.requests_other_bot_reply else "bot_followup"),
+            )
+        except Exception as error:
+            failures.append(f"{followup_bot.display_name}: {error}")
+            followup_placeholder.error(f"{followup_bot.display_name} could not consider a reply.")
+        else:
+            selected_followup = select_bot_followup(
+                followup,
+                directly_invited=primary_result.requests_other_bot_reply,
+            )
+            if selected_followup and selected_followup.message:
+                followup_placeholder.markdown(
+                    live_message_markup(selected_followup.message, tuple(history)),
+                    unsafe_allow_html=True,
+                )
+                history.append(selected_followup.message)
+            else:
+                passes.append(followup_bot.display_name)
+                followup_placeholder.caption(f"{followup_bot.display_name} did not interrupt.")
+
+    _store_live_history(history)
+    notices: list[str] = []
+    if passes:
+        quiet_bots = list(dict.fromkeys(passes))
+        if len(quiet_bots) == 1:
+            notices.append(f"{quiet_bots[0]} chose not to add another message.")
+        else:
+            notices.append(f"{' and '.join(quiet_bots)} chose not to add another message.")
+    if failures:
+        notices.append(" · ".join(failures))
+    if notices:
+        st.session_state["live_chat_notice"] = " ".join(notices)
+    st.session_state["reset_live_reply_target"] = True
+    st.rerun()
+
+
 def render_activity(playback: Playback, through_seq: int) -> None:
     visible = playback.visible_events(through_seq)
     current = visible[-1]
@@ -155,6 +595,41 @@ def render_activity(playback: Playback, through_seq: int) -> None:
                 st.json(event.technical_payload)
 
 
+def render_metrics(playback: Playback) -> None:
+    metrics = playback.metrics
+    st.markdown(
+        (
+            '<div class="metrics-grid">'
+            f"<div><strong>{metrics.offer_count}</strong><span>offers</span></div>"
+            f"<div><strong>{metrics.grant_count}</strong><span>grants</span></div>"
+            f"<div><strong>{metrics.message_count}</strong><span>messages</span></div>"
+            f"<div><strong>{metrics.reaction_count}</strong><span>reactions</span></div>"
+            f"<div><strong>{metrics.crossed_completion_count}</strong>"
+            "<span>crossed completions</span></div>"
+            "</div>"
+        ),
+        unsafe_allow_html=True,
+    )
+    names = {
+        participant.hermano_id: participant.display_name for participant in playback.participants
+    }
+    for participant in metrics.participants:
+        if participant.hermano_id not in names:
+            continue
+        st.markdown(
+            (
+                '<div class="metric-participant">'
+                f"<strong>{html.escape(names[participant.hermano_id])}</strong>"
+                f"<span>{participant.offers_received} offers · "
+                f"{participant.bids} bids · {participant.passes} passes · "
+                f"{participant.grants} grants · {participant.messages} messages · "
+                f"{participant.reactions} reactions</span>"
+                "</div>"
+            ),
+            unsafe_allow_html=True,
+        )
+
+
 def render_page() -> None:
     st.set_page_config(
         page_title="HermanoAgents Playback",
@@ -163,13 +638,50 @@ def render_page() -> None:
         initial_sidebar_state="expanded",
     )
     st.markdown(STYLES, unsafe_allow_html=True)
+    experience = st.selectbox(
+        "Experience",
+        ("Playback lab", "Live room"),
+        key="experience",
+    )
+    if experience == "Live room":
+        render_live_room()
+        return
     case = st.radio(
         "Playback case",
         tuple(SCENARIO_PATHS),
         horizontal=True,
         key="playback_case",
     )
-    playback = load_playback(case)
+    inference_source = st.radio(
+        "Inference source",
+        ("Deterministic fixture", "Live Codex"),
+        horizontal=True,
+        key="inference_source",
+        help=(
+            "Live Codex uses fictional personas with GPT-5.6-terra at medium "
+            "reasoning effort. It may take about a minute."
+        ),
+    )
+    if inference_source == "Live Codex":
+        live_key = f"live_codex_playback:{case}"
+        if st.button(
+            "Generate fictional playback",
+            type="primary",
+            use_container_width=False,
+        ):
+            with st.spinner("The fictional participants are deciding whether to speak…"):
+                st.session_state[live_key] = load_playback(case, provider="codex")
+        if live_key not in st.session_state:
+            st.info(
+                "Generate once to create a live playback. The result stays in this "
+                "Streamlit session, so slider changes and source reloads do not rerun Codex."
+            )
+            return
+        playback = st.session_state[live_key]
+        source_badge = "LIVE CODEX"
+    else:
+        playback = load_playback(case)
+        source_badge = "FIXTURE"
     render_sidebar(playback)
 
     st.markdown(
@@ -181,7 +693,7 @@ def render_page() -> None:
           <span class="channel-topic">
             Chat playback · fictional participants · {playback.maximum_seq} causal events
           </span>
-          <span class="sandbox-badge">SANDBOX</span>
+          <span class="sandbox-badge">{source_badge}</span>
         </header>
         """,
         unsafe_allow_html=True,
@@ -200,6 +712,9 @@ def render_page() -> None:
     )
     through_seq = int(st.session_state[playback_key])
     render_activity(playback, through_seq)
+    if through_seq == playback.maximum_seq:
+        with st.expander("Evaluation metrics", expanded=False):
+            render_metrics(playback)
 
     allocation_visible = any(
         event.kind == "conductor.allocation_recorded"
@@ -262,9 +777,17 @@ def render_page() -> None:
     )
 
     messages = playback.visible_messages(through_seq)
+    reactions = playback.visible_reactions(through_seq)
     if messages:
         for message in messages:
-            render_message(message)
+            render_message(
+                message,
+                tuple(
+                    reaction
+                    for reaction in reactions
+                    if reaction.target_message_id == message.message_id
+                ),
+            )
     else:
         st.markdown(
             """
@@ -346,6 +869,7 @@ section[data-testid="stSidebar"] [data-testid="stSidebarContent"] {
 .category-message { border-left-color:var(--discord-green); }
 .category-decision { border-left-color:#f0b232; }
 .category-generation { border-left-color:#eb459e; }
+.category-reaction { border-left-color:#f0b232; }
 .now-eyebrow { color:#949ba4; font-size:10px; font-weight:800; letter-spacing:.08em; }
 .now-title { color:#f2f3f5; font-size:15px; font-weight:750; margin-top:3px; }
 .now-detail { color:#b5bac1; font-size:13px; margin-top:3px; }
@@ -370,6 +894,9 @@ section[data-testid="stSidebar"] [data-testid="stSidebarContent"] {
 .message-text { color:#dbdee1; font-size:15px; line-height:1.45; margin-top:2px; }
 .provenance-row { margin-top:7px; }
 .provenance-pill { display:inline-block; color:#a7f3d0; background:rgba(35,165,89,.13); border:1px solid rgba(35,165,89,.28); border-radius:999px; font-size:10px; padding:2px 7px; margin-right:5px; }
+.message-reactions { margin-top:5px; }
+.reaction-pill { display:inline-block; color:#dbdee1; background:#2b2d31; border:1px solid rgba(255,255,255,.14); border-radius:7px; font-size:13px; padding:2px 7px; margin-right:5px; }
+.reaction-pill span { color:#949ba4; font-size:10px; margin-left:2px; }
 .quiet-state { display:flex; align-items:center; gap:13px; color:#b5bac1; padding:20px 14px; border:1px dashed rgba(255,255,255,.12); border-radius:7px; }
 .quiet-state strong, .quiet-state span { display:block; }
 .quiet-state strong { color:#f2f3f5; }
@@ -382,10 +909,19 @@ section[data-testid="stSidebar"] [data-testid="stSidebarContent"] {
 .activity-title, .activity-detail { display:block; }
 .activity-title { color:#dbdee1; font-size:13px; font-weight:700; }
 .activity-detail { color:#949ba4; font-size:11px; margin-top:2px; }
+.metrics-grid { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; margin-bottom:12px; }
+.metrics-grid div { background:#2b2d31; border:1px solid var(--discord-border); border-radius:5px; padding:9px; text-align:center; }
+.metrics-grid strong, .metrics-grid span { display:block; }
+.metrics-grid strong { color:#f2f3f5; font-size:18px; }
+.metrics-grid span { color:#949ba4; font-size:10px; margin-top:2px; }
+.metric-participant { display:flex; justify-content:space-between; gap:12px; border-bottom:1px solid var(--discord-border); padding:6px 2px; }
+.metric-participant strong { color:#dbdee1; font-size:12px; }
+.metric-participant span { color:#949ba4; font-size:11px; text-align:right; }
 @media (max-width: 760px) {
   [data-testid="stMainBlockContainer"] { padding:1rem 1rem 2rem; }
   .channel-header { margin:-1rem -1rem 1rem; padding:0 1rem; }
   .channel-topic { display:none; }
+  .metrics-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
 }
 </style>
 """

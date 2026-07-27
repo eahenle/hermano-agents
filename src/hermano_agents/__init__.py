@@ -10,8 +10,10 @@ from hermano_agents.authoring import (
     TaskClaim,
 )
 from hermano_agents.chat import (
+    SUPPORTED_REACTIONS,
     ChatService,
     CommittedMessage,
+    CommittedReaction,
     CompletedGeneration,
     GroundingViolation,
     InvalidChatTransition,
@@ -19,6 +21,13 @@ from hermano_agents.chat import (
     OutputClaimKind,
 )
 from hermano_agents.clock import Clock, FakeClock, SystemClock
+from hermano_agents.codex_model import (
+    CodexInvocationError,
+    CodexModelConfig,
+    CodexPersonaModel,
+    CodexStructuredClient,
+    StructuredCompletionClient,
+)
 from hermano_agents.coordination import (
     Allocation,
     AuthoringTask,
@@ -41,22 +50,57 @@ from hermano_agents.dummy_model import (
     DummyRevalidationOutput,
 )
 from hermano_agents.event_log import (
+    LATEST_DATABASE_VERSION,
     IdempotencyConflict,
     RoomEvent,
     RoomSnapshot,
     SQLiteRoomEventLog,
+)
+from hermano_agents.lifecycle import (
+    DataAsset,
+    DataLifecycleRegistry,
+    InvalidLifecycleTransition,
+)
+from hermano_agents.live_chat import (
+    LiveBot,
+    LiveBotResult,
+    LiveChatAgent,
+    LiveChatMessage,
+)
+from hermano_agents.metrics import (
+    ParticipantMetrics,
+    RoomMetrics,
+    RoomMetricsService,
+    project_room_metrics,
 )
 from hermano_agents.playback import (
     Playback,
     PlaybackEvent,
     PlaybackMessage,
     PlaybackParticipant,
+    PlaybackReaction,
     build_playback,
+)
+from hermano_agents.policy import (
+    ParticipantConsent,
+    PersonalClaimAuthorization,
+    PolicyDenied,
+    PolicyRegistry,
+    SourceAuthorization,
+)
+from hermano_agents.replay import CausalReplayService, ReplayEpisode
+from hermano_agents.room_features import (
+    RoomFeatures,
+    RoomFeatureService,
+    RoomGateAssessment,
+    RoomGateConfig,
+    RoomGateService,
 )
 from hermano_agents.sandbox import (
     DummySandboxRunner,
     DummyScenario,
     SandboxResult,
+    export_synthetic_transcript_jsonl,
     load_dummy_scenario,
 )
 from hermano_agents.scout_events import (
@@ -69,11 +113,26 @@ from hermano_agents.scout_events import (
     SourceReference,
 )
 from hermano_agents.threads import ConversationThread, ThreadProjectionService, ThreadState
+from hermano_agents.wire import (
+    REFERENCE_CONVERSATION_WIRE_VERSION,
+    REPLAY_EPISODE_WIRE_VERSION,
+    ROOM_EVENT_WIRE_VERSION,
+    SANDBOX_RESULT_WIRE_VERSION,
+    SYNTHETIC_TRANSCRIPT_TURN_WIRE_VERSION,
+    WireContract,
+    WireContractViolation,
+    load_wire_schema,
+    validate_wire_document,
+)
 
 __all__ = [
     "Claim",
     "ChatService",
     "Clock",
+    "CodexInvocationError",
+    "CodexModelConfig",
+    "CodexPersonaModel",
+    "CodexStructuredClient",
     "Allocation",
     "AuthoringTask",
     "AuthoringService",
@@ -81,11 +140,15 @@ __all__ = [
     "BidActionClass",
     "BidDecision",
     "ConfiguredDelaySampler",
+    "CausalReplayService",
     "CommittedMessage",
+    "CommittedReaction",
     "CompletedGeneration",
     "ContextReference",
     "ConversationThread",
     "CoordinationService",
+    "DataAsset",
+    "DataLifecycleRegistry",
     "DummyBidOutput",
     "DummyDraft",
     "DummyPersona",
@@ -96,22 +159,47 @@ __all__ = [
     "FakeClock",
     "GroundingViolation",
     "IdempotencyConflict",
+    "LATEST_DATABASE_VERSION",
     "InFlightGeneration",
     "InvalidAuthoringTransition",
     "InvalidScoutTransition",
     "InvalidCoordinationDecision",
+    "InvalidLifecycleTransition",
     "InvalidChatTransition",
+    "LiveBot",
+    "LiveBotResult",
+    "LiveChatAgent",
+    "LiveChatMessage",
     "Offer",
     "OfferKind",
     "OutputClaim",
     "OutputClaimKind",
+    "ParticipantMetrics",
+    "ParticipantConsent",
+    "PersonalClaimAuthorization",
     "Playback",
     "PlaybackEvent",
     "PlaybackMessage",
     "PlaybackParticipant",
+    "PlaybackReaction",
+    "PolicyDenied",
+    "PolicyRegistry",
     "PreparedGeneration",
+    "REFERENCE_CONVERSATION_WIRE_VERSION",
+    "ReplayEpisode",
+    "REPLAY_EPISODE_WIRE_VERSION",
     "RoomEvent",
+    "RoomFeatures",
+    "RoomFeatureService",
+    "RoomGateAssessment",
+    "RoomGateConfig",
+    "RoomGateService",
+    "RoomMetrics",
+    "RoomMetricsService",
     "RoomSnapshot",
+    "ROOM_EVENT_WIRE_VERSION",
+    "SANDBOX_RESULT_WIRE_VERSION",
+    "SYNTHETIC_TRANSCRIPT_TURN_WIRE_VERSION",
     "SandboxResult",
     "Revalidation",
     "RevalidationAction",
@@ -121,11 +209,20 @@ __all__ = [
     "ScoutEventTransitionService",
     "ScoutObservation",
     "SourceReference",
+    "SourceAuthorization",
+    "SUPPORTED_REACTIONS",
     "SoftGrant",
     "SystemClock",
+    "StructuredCompletionClient",
     "TaskClaim",
     "ThreadProjectionService",
     "ThreadState",
+    "WireContract",
+    "WireContractViolation",
     "load_dummy_scenario",
+    "load_wire_schema",
+    "validate_wire_document",
+    "project_room_metrics",
     "build_playback",
+    "export_synthetic_transcript_jsonl",
 ]

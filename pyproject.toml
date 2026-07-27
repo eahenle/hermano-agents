@@ -20,7 +20,7 @@ package-dir = { "" = "src" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-hermano_agents = ["data/*.json"]
+hermano_agents = ["data/*.json", "schemas/*.json"]
 
 [tool.ruff]
 line-length = 100

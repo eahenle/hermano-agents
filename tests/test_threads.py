@@ -38,8 +38,12 @@ class ThreadProjectionTest(unittest.TestCase):
             thread.message_ids,
             tuple(message.message_id for message in result.messages),
         )
-        self.assertEqual(thread.version, 6)
-        self.assertEqual(thread.last_activity_at, result.messages[-1].emitted_at)
+        self.assertEqual(thread.version, 7)
+        self.assertEqual(
+            thread.reaction_ids,
+            tuple(reaction.reaction_id for reaction in result.reactions),
+        )
+        self.assertEqual(thread.last_activity_at, result.reactions[-1].emitted_at)
 
     def test_new_topic_commit_opens_stable_thread_with_source_event(self) -> None:
         scenario = load_dummy_scenario(DATA_DIRECTORY / "dummy-sandbox.json")
@@ -49,6 +53,7 @@ class ThreadProjectionTest(unittest.TestCase):
 
         self.assertEqual(len(threads), 1)
         self.assertEqual(threads[0].message_ids, (result.messages[0].message_id,))
+        self.assertEqual(threads[0].reaction_ids, ())
         self.assertEqual(
             threads[0].related_event_ids,
             (result.messages[0].related_event_id,),

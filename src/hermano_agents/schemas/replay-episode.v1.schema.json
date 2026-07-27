@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hermano-agents.local/schemas/replay-episode.v1.schema.json",
+  "title": "HermanoAgents Causal Replay Episode v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "room_id",
+    "episode_id",
+    "action",
+    "hermano_id",
+    "decision_seq",
+    "context_cutoff_seq",
+    "context_hash",
+    "outcome_seq",
+    "thread_id",
+    "target_message_id",
+    "output",
+    "policy_version",
+    "consent_version",
+    "context_events"
+  ],
+  "properties": {
+    "schema_version": {"const": "hermano.replay-episode.v1"},
+    "room_id": {"type": "string", "minLength": 1},
+    "episode_id": {"type": "string", "minLength": 1},
+    "action": {"type": "string", "minLength": 1},
+    "hermano_id": {"type": "string", "minLength": 1},
+    "decision_seq": {"type": "integer", "minimum": 1},
+    "context_cutoff_seq": {"type": "integer", "minimum": 0},
+    "context_hash": {"type": "string", "minLength": 1},
+    "outcome_seq": {"type": "integer", "minimum": 1},
+    "thread_id": {"type": ["string", "null"]},
+    "target_message_id": {"type": ["string", "null"]},
+    "output": {"type": "string", "minLength": 1},
+    "policy_version": {"type": "string", "minLength": 1},
+    "consent_version": {"type": "string", "minLength": 1},
+    "context_events": {
+      "type": "array",
+      "items": {"type": "object"}
+    }
+  }
+}

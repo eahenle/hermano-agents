@@ -5,6 +5,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from policy_helpers import configured_policy
+
 from hermano_agents import (
     AuthoringService,
     BidActionClass,
@@ -14,6 +16,7 @@ from hermano_agents import (
     CoordinationService,
     FakeClock,
     InvalidAuthoringTransition,
+    PolicyDenied,
     RevalidationAction,
     ScoutEventTransitionService,
     ScoutObservation,
@@ -35,11 +38,13 @@ class AuthoringServiceTest(unittest.TestCase):
             maximum_ms=3_000,
             seed="authoring-tests",
         )
+        self.policy = configured_policy(self.log, self.clock)
         self.scout = ScoutEventTransitionService(
             self.log,
             self.clock,
             policy_version="policy-v1",
             consent_version="consent-v1",
+            policy_registry=self.policy,
         )
         self.coordination = CoordinationService(
             self.log,
@@ -47,6 +52,7 @@ class AuthoringServiceTest(unittest.TestCase):
             policy_version="policy-v1",
             consent_version="consent-v1",
             delay_sampler=self.delay_sampler,
+            policy_registry=self.policy,
         )
         self.authoring = AuthoringService(
             self.log,
@@ -54,6 +60,7 @@ class AuthoringServiceTest(unittest.TestCase):
             policy_version="policy-v1",
             consent_version="consent-v1",
             delay_sampler=self.delay_sampler,
+            policy_registry=self.policy,
         )
         observed = self.scout.observe("room-alpha", self.observation(), idempotency_key="observe-1")
         self.scout.normalize("room-alpha", observed.event_id, idempotency_key="normalize-1")
@@ -153,6 +160,46 @@ class AuthoringServiceTest(unittest.TestCase):
                 idempotency_key="early-claim",
             )
 
+    def test_consent_revocation_stops_due_task_before_authorship(self) -> None:
+        task = self.task()
+        self.clock.set(task.scheduled_for)
+        self.policy.revoke_consent(
+            "room-alpha",
+            hermano_id="hermano-a",
+            consent_version="consent-v1",
+            idempotency_key="revoke-before-claim",
+        )
+
+        with self.assertRaisesRegex(PolicyDenied, "revoked"):
+            self.authoring.claim_due_task(
+                "room-alpha",
+                task.task_id,
+                worker_id="worker-a",
+                lease_duration=timedelta(minutes=1),
+                idempotency_key="claim-after-revocation",
+            )
+
+    def test_source_revocation_stops_revalidation(self) -> None:
+        claim = self.claim()
+        self.policy.revoke_source(
+            "room-alpha",
+            authorization_id="auth-public",
+            policy_version="policy-v1",
+            idempotency_key="revoke-source-before-revalidation",
+        )
+
+        with self.assertRaisesRegex(PolicyDenied, "revoked"):
+            self.authoring.revalidate(
+                "room-alpha",
+                claim.task_id,
+                worker_id=claim.worker_id,
+                decision=RevalidationAction.START_THREAD,
+                reason_codes=("EVENT_STILL_RELEVANT",),
+                model_version="persona-a-v1",
+                prompt_template_version="speak-v1",
+                idempotency_key="revalidate-after-source-revocation",
+            )
+
     def test_expired_lease_can_be_reclaimed_but_old_worker_loses_authority(self) -> None:
         first = self.claim()
         self.clock.set(first.lease_expires_at)
@@ -224,7 +271,7 @@ class AuthoringServiceTest(unittest.TestCase):
         self.assertNotIn(later_message.event_id, {event.event_id for event in frozen.events})
         self.assertEqual(frozen.content_hash, generation.context_hash)
 
-    def test_new_thread_task_cannot_revalidate_as_reply(self) -> None:
+    def test_new_thread_task_cannot_revalidate_as_reply_or_reaction(self) -> None:
         claim = self.claim()
 
         with self.assertRaisesRegex(InvalidAuthoringTransition, "cannot.*replies"):
@@ -237,6 +284,17 @@ class AuthoringServiceTest(unittest.TestCase):
                 model_version="persona-a-v1",
                 prompt_template_version="speak-v1",
                 idempotency_key="invalid-reply",
+            )
+        with self.assertRaisesRegex(InvalidAuthoringTransition, "cannot.*reactions"):
+            self.authoring.revalidate(
+                "room-alpha",
+                claim.task_id,
+                worker_id=claim.worker_id,
+                decision=RevalidationAction.REACT,
+                reason_codes=("ACKNOWLEDGE",),
+                target_message_id="message-unrelated",
+                reaction="🎉",
+                idempotency_key="invalid-reaction",
             )
 
     def test_reclaimed_task_can_start_already_prepared_generation(self) -> None:

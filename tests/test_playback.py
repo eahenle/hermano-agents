@@ -32,6 +32,14 @@ class PlaybackProjectionTest(unittest.TestCase):
         self.assertIn("Conductor allocated the floor", headlines)
         self.assertIn("Ana started composing", headlines)
         self.assertIn("Ana's message appeared", headlines)
+        offer = next(
+            event for event in self.playback.events if event.kind == "conductor.offer_created"
+        )
+        allocation = next(
+            event for event in self.playback.events if event.kind == "conductor.allocation_recorded"
+        )
+        self.assertIn("room gate observed 0 recent chat activities", offer.detail)
+        self.assertIn("light gate saw 0 active authoring tasks", allocation.detail)
 
     def test_participant_projection_separates_pass_from_silence(self) -> None:
         participants = {
@@ -84,6 +92,20 @@ class PlaybackProjectionTest(unittest.TestCase):
             "Riley continued the thread",
             [event.headline for event in playback.events],
         )
+        self.assertEqual(playback.maximum_seq, 32)
+        self.assertEqual(playback.visible_reactions(31), ())
+        self.assertEqual(
+            [
+                (
+                    reaction.display_name,
+                    reaction.target_message_id,
+                    reaction.reaction,
+                )
+                for reaction in playback.visible_reactions(32)
+            ],
+            [("Cam", "message_riley_closing", "🎉")],
+        )
+        self.assertEqual(playback.events[-1].headline, "Cam reacted 🎉")
 
 
 if __name__ == "__main__":

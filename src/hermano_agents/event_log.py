@@ -13,6 +13,13 @@ from types import MappingProxyType
 from typing import Any
 
 from hermano_agents.clock import require_utc
+from hermano_agents.wire import (
+    ROOM_EVENT_WIRE_VERSION,
+    WireContract,
+    validate_wire_document,
+)
+
+LATEST_DATABASE_VERSION = 4
 
 
 class IdempotencyConflict(RuntimeError):
@@ -55,7 +62,8 @@ class RoomEvent:
     idempotency_key: str
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        document = {
+            "schema_version": ROOM_EVENT_WIRE_VERSION,
             "event_id": self.event_id,
             "room_id": self.room_id,
             "seq": self.seq,
@@ -67,6 +75,8 @@ class RoomEvent:
             "consent_version": self.consent_version,
             "idempotency_key": self.idempotency_key,
         }
+        validate_wire_document(document, WireContract.ROOM_EVENT_V1)
+        return document
 
 
 @dataclass(frozen=True)
@@ -87,9 +97,142 @@ class SQLiteRoomEventLog:
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA foreign_keys = ON")
         self._connection.execute("PRAGMA journal_mode = WAL")
-        self._create_schema()
+        self._migrate_schema()
 
-    def _create_schema(self) -> None:
+    def _migrate_schema(self) -> None:
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY CHECK (version > 0),
+                    applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            applied = {
+                int(row["version"])
+                for row in self._connection.execute(
+                    "SELECT version FROM schema_migrations ORDER BY version"
+                ).fetchall()
+            }
+            if applied and max(applied) > LATEST_DATABASE_VERSION:
+                raise RuntimeError("database schema is newer than this application")
+            for version in range(1, LATEST_DATABASE_VERSION + 1):
+                if version in applied:
+                    continue
+                self._apply_migration(version)
+                self._connection.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?)",
+                    (version,),
+                )
+            self._connection.execute("COMMIT")
+        except BaseException:
+            if self._connection.in_transaction:
+                self._connection.execute("ROLLBACK")
+            raise
+
+    def _apply_migration(self, version: int) -> None:
+        if version == 1:
+            self._create_room_events_table()
+            return
+        if version == 2:
+            columns = {
+                row["name"]
+                for row in self._connection.execute("PRAGMA table_info(room_events)").fetchall()
+            }
+            if "wire_schema_version" not in columns:
+                self._connection.execute(
+                    """
+                    ALTER TABLE room_events
+                    ADD COLUMN wire_schema_version TEXT NOT NULL
+                    DEFAULT 'hermano.room-event.v1'
+                    """
+                )
+            return
+        if version == 3:
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS policy_records (
+                    record_id TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL CHECK (seq > 0),
+                    kind TEXT NOT NULL,
+                    subject_id TEXT NOT NULL,
+                    version TEXT NOT NULL,
+                    occurred_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    UNIQUE (room_id, idempotency_key),
+                    UNIQUE (room_id, seq)
+                )
+                """
+            )
+            self._connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS policy_records_subject
+                ON policy_records (room_id, subject_id, seq)
+                """
+            )
+            return
+        if version == 4:
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS data_assets (
+                    asset_id TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL,
+                    policy_version TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    storage_ref TEXT NOT NULL,
+                    subject_ids_json TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    registered_at TEXT NOT NULL,
+                    retention_until TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    UNIQUE (room_id, idempotency_key)
+                )
+                """
+            )
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS data_lineage (
+                    room_id TEXT NOT NULL,
+                    source_asset_id TEXT NOT NULL,
+                    derived_asset_id TEXT NOT NULL,
+                    PRIMARY KEY (room_id, source_asset_id, derived_asset_id),
+                    FOREIGN KEY (source_asset_id) REFERENCES data_assets(asset_id),
+                    FOREIGN KEY (derived_asset_id) REFERENCES data_assets(asset_id)
+                )
+                """
+            )
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS deletion_records (
+                    record_id TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL CHECK (seq > 0),
+                    asset_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    proof_ref TEXT,
+                    occurred_at TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    UNIQUE (room_id, seq),
+                    UNIQUE (room_id, idempotency_key),
+                    FOREIGN KEY (asset_id) REFERENCES data_assets(asset_id)
+                )
+                """
+            )
+            self._connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS deletion_records_asset
+                ON deletion_records (room_id, asset_id, seq)
+                """
+            )
+            return
+        raise RuntimeError(f"unknown database migration {version}")
+
+    def _create_room_events_table(self) -> None:
         self._connection.execute(
             """
             CREATE TABLE IF NOT EXISTS room_events (
@@ -114,6 +257,22 @@ class SQLiteRoomEventLog:
             CREATE INDEX IF NOT EXISTS room_events_aggregate
             ON room_events (room_id, aggregate_id, seq)
             """
+        )
+
+    @property
+    def database_version(self) -> int:
+        row = self._connection.execute(
+            "SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations"
+        ).fetchone()
+        return int(row["version"])
+
+    @property
+    def applied_migrations(self) -> tuple[int, ...]:
+        return tuple(
+            int(row["version"])
+            for row in self._connection.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            ).fetchall()
         )
 
     def close(self) -> None:
@@ -188,8 +347,9 @@ class SQLiteRoomEventLog:
                 """
                 INSERT INTO room_events (
                     room_id, seq, event_id, kind, aggregate_id, occurred_at,
-                    payload_json, policy_version, consent_version, idempotency_key
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    payload_json, policy_version, consent_version, idempotency_key,
+                    wire_schema_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     room_id,
@@ -202,6 +362,7 @@ class SQLiteRoomEventLog:
                     policy_version,
                     consent_version,
                     idempotency_key,
+                    ROOM_EVENT_WIRE_VERSION,
                 ),
             )
             self._connection.execute("COMMIT")
@@ -259,7 +420,7 @@ class SQLiteRoomEventLog:
     def snapshot(self, room_id: str, *, through_seq: int | None = None) -> RoomSnapshot:
         events = self.events(room_id, through_seq=through_seq)
         seq = events[-1].seq if events else 0
-        serialized = _canonical_json([event.as_dict() for event in events]).encode()
+        serialized = _canonical_json([_hashable_event_dict(event) for event in events]).encode()
         digest = hashlib.sha256(serialized).hexdigest()
         return RoomSnapshot(
             room_id=room_id,
@@ -287,11 +448,16 @@ class SQLiteRoomEventLog:
                 row["payload_json"] == payload_json,
                 row["policy_version"] == policy_version,
                 row["consent_version"] == consent_version,
+                row["wire_schema_version"] == ROOM_EVENT_WIRE_VERSION,
             )
         )
 
     @staticmethod
     def _from_row(row: sqlite3.Row) -> RoomEvent:
+        if row["wire_schema_version"] != ROOM_EVENT_WIRE_VERSION:
+            raise RuntimeError(
+                f"unsupported stored event wire version {row['wire_schema_version']!r}"
+            )
         return RoomEvent(
             event_id=row["event_id"],
             room_id=row["room_id"],
@@ -308,5 +474,11 @@ class SQLiteRoomEventLog:
 
 def hash_events(events: Iterable[RoomEvent]) -> str:
     """Return the stable content hash used by a frozen authorship context."""
-    serialized = _canonical_json([event.as_dict() for event in events]).encode()
+    serialized = _canonical_json([_hashable_event_dict(event) for event in events]).encode()
     return f"sha256:{hashlib.sha256(serialized).hexdigest()}"
+
+
+def _hashable_event_dict(event: RoomEvent) -> dict[str, Any]:
+    document = event.as_dict()
+    document.pop("schema_version")
+    return document

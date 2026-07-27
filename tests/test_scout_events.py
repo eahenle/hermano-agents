@@ -5,11 +5,14 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from policy_helpers import configured_policy
+
 from hermano_agents import (
     Claim,
     FakeClock,
     IdempotencyConflict,
     InvalidScoutTransition,
+    PolicyDenied,
     ScoutEventState,
     ScoutEventTransitionService,
     ScoutObservation,
@@ -42,11 +45,13 @@ class ScoutEventTransitionServiceTest(unittest.TestCase):
         database = Path(self.temporary_directory.name) / "events.sqlite3"
         self.log = SQLiteRoomEventLog(database)
         self.clock = FakeClock(START + timedelta(seconds=2))
+        self.policy = configured_policy(self.log, self.clock, participant_ids=())
         self.service = ScoutEventTransitionService(
             self.log,
             self.clock,
             policy_version="policy-v1",
             consent_version="consent-v1",
+            policy_registry=self.policy,
         )
 
     def tearDown(self) -> None:
@@ -77,6 +82,7 @@ class ScoutEventTransitionServiceTest(unittest.TestCase):
             self.clock,
             policy_version="policy-v1",
             consent_version="consent-v1",
+            policy_registry=self.policy,
         ).get("room-alpha", offered.event_id)
         self.assertEqual(rebuilt, offered)
 
@@ -160,6 +166,7 @@ class ScoutEventTransitionServiceTest(unittest.TestCase):
             self.clock,
             policy_version="policy-v2",
             consent_version="consent-v1",
+            policy_registry=self.policy,
         )
 
         with self.assertRaisesRegex(InvalidScoutTransition, "versions must match"):
@@ -181,6 +188,21 @@ class ScoutEventTransitionServiceTest(unittest.TestCase):
                 dedupe_key="release",
                 sensitivity="public",
                 source_refs=(SourceReference("prov-1", "auth-public"),),
+            )
+
+    def test_revoked_source_cannot_be_ingested(self) -> None:
+        self.policy.revoke_source(
+            "room-alpha",
+            authorization_id="auth-public",
+            policy_version="policy-v1",
+            idempotency_key="revoke-source",
+        )
+
+        with self.assertRaisesRegex(PolicyDenied, "revoked"):
+            self.service.observe(
+                "room-alpha",
+                observation(),
+                idempotency_key="observe-after-revocation",
             )
 
 

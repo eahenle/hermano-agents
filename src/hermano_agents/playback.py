@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from hermano_agents.event_log import RoomEvent
+from hermano_agents.metrics import RoomMetrics, project_room_metrics
 from hermano_agents.sandbox import DummyScenario, SandboxResult
 
 
@@ -36,6 +37,18 @@ class PlaybackMessage:
 
 
 @dataclass(frozen=True)
+class PlaybackReaction:
+    seq: int
+    reaction_id: str
+    hermano_id: str
+    display_name: str
+    target_message_id: str
+    thread_id: str | None
+    reaction: str
+    emitted_at: datetime
+
+
+@dataclass(frozen=True)
 class PlaybackParticipant:
     hermano_id: str
     display_name: str
@@ -54,7 +67,9 @@ class Playback:
     summary: str
     events: tuple[PlaybackEvent, ...]
     messages: tuple[PlaybackMessage, ...]
+    reactions: tuple[PlaybackReaction, ...]
     participants: tuple[PlaybackParticipant, ...]
+    metrics: RoomMetrics
 
     @property
     def maximum_seq(self) -> int:
@@ -65,6 +80,9 @@ class Playback:
 
     def visible_events(self, through_seq: int) -> tuple[PlaybackEvent, ...]:
         return tuple(event for event in self.events if event.seq <= through_seq)
+
+    def visible_reactions(self, through_seq: int) -> tuple[PlaybackReaction, ...]:
+        return tuple(reaction for reaction in self.reactions if reaction.seq <= through_seq)
 
 
 def build_playback(result: SandboxResult, scenario: DummyScenario) -> Playback:
@@ -92,6 +110,19 @@ def build_playback(result: SandboxResult, scenario: DummyScenario) -> Playback:
             reply_to_display_name=message_authors.get(message.reply_to_message_id),
         )
         for message in result.messages
+    )
+    reactions = tuple(
+        PlaybackReaction(
+            seq=reaction.seq,
+            reaction_id=reaction.reaction_id,
+            hermano_id=reaction.hermano_id,
+            display_name=names.get(reaction.hermano_id, reaction.hermano_id),
+            target_message_id=reaction.target_message_id,
+            thread_id=reaction.thread_id,
+            reaction=reaction.reaction,
+            emitted_at=reaction.emitted_at,
+        )
+        for reaction in result.reactions
     )
     message_counts = {
         hermano_id: sum(message.hermano_id == hermano_id for message in messages)
@@ -122,7 +153,9 @@ def build_playback(result: SandboxResult, scenario: DummyScenario) -> Playback:
         summary=scenario.observation.summary,
         events=tuple(_event_projection(event, names) for event in result.events),
         messages=messages,
+        reactions=reactions,
         participants=participants,
+        metrics=project_room_metrics(result.room_id, result.events),
     )
 
 
@@ -150,7 +183,14 @@ def _event_projection(event: RoomEvent, names: dict[str, str]) -> PlaybackEvent:
             names.get(identifier, identifier) for identifier in payload["recipient_ids"]
         )
         headline = "Conductor opened a response window"
-        detail = f"{recipients} may independently bid, pass, or defer."
+        assessment = payload.get("room_gate_assessment")
+        activity = (
+            "unknown" if assessment is None else assessment["features"]["recent_activity_count"]
+        )
+        detail = (
+            f"{recipients} may independently bid, pass, or defer. "
+            f"The room gate observed {activity} recent chat activities."
+        )
     elif event.kind == "hermano.bid_recorded":
         category = "decision"
         name = names.get(payload["hermano_id"], payload["hermano_id"])
@@ -169,7 +209,14 @@ def _event_projection(event: RoomEvent, names: dict[str, str]) -> PlaybackEvent:
             names.get(grant["hermano_id"], grant["hermano_id"]) for grant in payload["grants"]
         )
         headline = "Conductor allocated the floor"
-        detail = f"Soft grants went to {grantees or 'no one'}."
+        assessment = payload.get("allocation_gate_assessment")
+        active_tasks = (
+            "unknown" if assessment is None else assessment["features"]["active_task_count"]
+        )
+        detail = (
+            f"Soft grants went to {grantees or 'no one'}. "
+            f"The light gate saw {active_tasks} active authoring tasks."
+        )
     elif event.kind == "scheduler.task_claimed":
         category = "timing"
         hermano_id = payload["worker_id"].split(":")[-1]
@@ -193,6 +240,11 @@ def _event_projection(event: RoomEvent, names: dict[str, str]) -> PlaybackEvent:
         name = names.get(payload["hermano_id"], payload["hermano_id"])
         headline = f"{name} finished composing"
         detail = "The grounded draft entered the message outbox."
+    elif event.kind == "generation.discarded":
+        category = "decision"
+        name = names.get(payload["hermano_id"], payload["hermano_id"])
+        headline = f"{name}'s draft was discarded"
+        detail = "Consent or source authorization changed before emission."
     elif event.kind == "chat.message_committed":
         category = "message"
         name = names.get(payload["hermano_id"], payload["hermano_id"])
@@ -206,6 +258,11 @@ def _event_projection(event: RoomEvent, names: dict[str, str]) -> PlaybackEvent:
         else:
             headline = f"{name}'s message appeared"
             detail = "The outbox committed it exactly once."
+    elif event.kind == "chat.reaction_committed":
+        category = "reaction"
+        name = names.get(payload["hermano_id"], payload["hermano_id"])
+        headline = f"{name} reacted {payload['reaction']}"
+        detail = "The reaction attached to the target message exactly once."
 
     return PlaybackEvent(
         seq=event.seq,

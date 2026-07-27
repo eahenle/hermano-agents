@@ -12,6 +12,7 @@ from typing import Any
 
 from hermano_agents.clock import Clock, require_utc
 from hermano_agents.event_log import IdempotencyConflict, RoomEvent, SQLiteRoomEventLog
+from hermano_agents.policy import PolicyRegistry
 
 
 class InvalidScoutTransition(RuntimeError):
@@ -146,6 +147,7 @@ class ScoutEventTransitionService:
         *,
         policy_version: str,
         consent_version: str,
+        policy_registry: PolicyRegistry,
     ) -> None:
         if not policy_version.strip() or not consent_version.strip():
             raise ValueError("policy_version and consent_version must not be blank")
@@ -153,6 +155,7 @@ class ScoutEventTransitionService:
         self._clock = clock
         self._policy_version = policy_version
         self._consent_version = consent_version
+        self._policy_registry = policy_registry
 
     def observe(
         self, room_id: str, observation: ScoutObservation, *, idempotency_key: str
@@ -170,6 +173,14 @@ class ScoutEventTransitionService:
                 )
             return self.get(room_id, event_id)
 
+        for source in observation.source_refs:
+            self._policy_registry.require_source(
+                room_id,
+                source.authorization_id,
+                self._policy_version,
+                purpose="scout_ingestion",
+                sensitivity=observation.sensitivity,
+            )
         self._event_log.append(
             event_id=_stable_id("log", room_id, idempotency_key),
             room_id=room_id,

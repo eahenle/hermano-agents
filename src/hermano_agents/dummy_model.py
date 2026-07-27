@@ -20,6 +20,7 @@ class DummyPersona:
     bid_strength: float
     voice_prefix: str
     consented: bool
+    character_notes: str = "A fictional group-chat participant with no real-person source."
 
     def __post_init__(self) -> None:
         if not self.hermano_id.strip() or not self.display_name.strip():
@@ -32,6 +33,8 @@ class DummyPersona:
             raise ValueError("dummy persona needs at least one interest keyword")
         if not self.voice_prefix.strip():
             raise ValueError("voice_prefix must not be blank")
+        if not self.character_notes.strip():
+            raise ValueError("character_notes must not be blank")
 
 
 @dataclass(frozen=True)
@@ -105,6 +108,16 @@ class DummyPersonaModel:
             strength=output.strength,
             coarse_intent=f"respond to the ongoing discussion about {trigger_text[:80]}",
             redundancy_key=f"reply:{self.persona.hermano_id}",
+        )
+
+    def decide_reaction_bid(self) -> DummyBidOutput:
+        return DummyBidOutput(
+            decision=BidDecision.BID,
+            reason_codes=("THREAD_INTEREST", "LIGHTWEIGHT_ACKNOWLEDGEMENT"),
+            action_class=BidActionClass.RESPOND_OR_REACT,
+            strength=self.persona.bid_strength,
+            coarse_intent="acknowledge the completed exchange without another message",
+            redundancy_key=f"reaction:{self.persona.hermano_id}",
         )
 
     def revalidate(

@@ -13,6 +13,8 @@ from typing import Any, Protocol
 
 from hermano_agents.clock import Clock
 from hermano_agents.event_log import IdempotencyConflict, RoomEvent, SQLiteRoomEventLog
+from hermano_agents.policy import PolicyRegistry
+from hermano_agents.room_features import RoomGateService
 from hermano_agents.scout_events import (
     InvalidScoutTransition,
     ScoutEventState,
@@ -169,6 +171,8 @@ class CoordinationService:
         consent_version: str,
         delay_sampler: DelaySampler,
         maximum_grants_per_offer: int = 2,
+        room_gate: RoomGateService | None = None,
+        policy_registry: PolicyRegistry,
     ) -> None:
         if not policy_version.strip() or not consent_version.strip():
             raise ValueError("policy_version and consent_version must not be blank")
@@ -180,11 +184,14 @@ class CoordinationService:
         self._consent_version = consent_version
         self._delay_sampler = delay_sampler
         self._maximum_grants_per_offer = maximum_grants_per_offer
+        self._room_gate = room_gate or RoomGateService(event_log, clock)
+        self._policy_registry = policy_registry
         self._scout_events = ScoutEventTransitionService(
             event_log,
             clock,
             policy_version=policy_version,
             consent_version=consent_version,
+            policy_registry=policy_registry,
         )
 
     def create_new_thread_offer(
@@ -206,6 +213,7 @@ class CoordinationService:
             raise ValueError("offer recipients must be unique")
         if bid_window <= timedelta(0) or cooldown <= timedelta(0):
             raise ValueError("bid_window and cooldown must be positive")
+        self._require_recipient_consent(room_id, recipients)
 
         prior = self._event_log.get_by_idempotency_key(room_id, idempotency_key)
         if prior is not None:
@@ -227,6 +235,14 @@ class CoordinationService:
         now = self._clock.now()
         if now >= scout_event.observation.expires_at:
             raise InvalidCoordinationDecision("expired event cannot receive an offer")
+        gate = self._room_gate.assess_offer(
+            room_id,
+            offer_kind=OfferKind.NEW_THREAD.value,
+        )
+        if not gate.allowed:
+            raise InvalidCoordinationDecision(
+                f"substantive room gate denied offer: {', '.join(gate.reason_codes)}"
+            )
         snapshot = self._event_log.snapshot(room_id)
         offer_id = _stable_id("offer", room_id, idempotency_key)
         bid_deadline = now + bid_window
@@ -240,6 +256,7 @@ class CoordinationService:
             "recipient_ids": list(recipients),
             "allowed_decisions": [decision.value for decision in BidDecision],
             "room_gate_reason_codes": list(reasons),
+            "room_gate_assessment": gate.as_dict(),
             "inspiration_context_ref": _context_dict(
                 ContextReference(room_id, snapshot.seq, snapshot.content_hash)
             ),
@@ -284,6 +301,7 @@ class CoordinationService:
             raise ValueError("offer recipients must be unique")
         if bid_window <= timedelta(0) or cooldown <= timedelta(0):
             raise ValueError("bid_window and cooldown must be positive")
+        self._require_recipient_consent(room_id, recipients)
 
         prior = self._event_log.get_by_idempotency_key(room_id, idempotency_key)
         if prior is not None:
@@ -316,6 +334,24 @@ class CoordinationService:
             raise InvalidCoordinationDecision("reactive offer requires a committed trigger message")
         self._require_versions(trigger.policy_version, trigger.consent_version)
         now = self._clock.now()
+        cooled_down = self._reactive_cooldown_recipients(
+            room_id,
+            trigger_message_id=trigger_message_id,
+            recipient_ids=recipients,
+            now=now,
+        )
+        if cooled_down:
+            raise InvalidCoordinationDecision(
+                f"reactive offer cooldown is active for {', '.join(cooled_down)}"
+            )
+        gate = self._room_gate.assess_offer(
+            room_id,
+            offer_kind=OfferKind.REACTIVE.value,
+        )
+        if not gate.allowed:
+            raise InvalidCoordinationDecision(
+                f"substantive room gate denied offer: {', '.join(gate.reason_codes)}"
+            )
         snapshot = self._event_log.snapshot(room_id)
         offer_id = _stable_id("offer", room_id, idempotency_key)
         event = self._event_log.append(
@@ -333,6 +369,7 @@ class CoordinationService:
                 "recipient_ids": list(recipients),
                 "allowed_decisions": [decision.value for decision in BidDecision],
                 "room_gate_reason_codes": list(reasons),
+                "room_gate_assessment": gate.as_dict(),
                 "inspiration_context_ref": _context_dict(
                     ContextReference(room_id, snapshot.seq, snapshot.content_hash)
                 ),
@@ -400,6 +437,12 @@ class CoordinationService:
         self._require_versions(offer.policy_version, offer.consent_version)
         if hermano_id not in offer.recipient_ids:
             raise InvalidCoordinationDecision("only an offer recipient may respond")
+        self._policy_registry.require_consent(
+            room_id,
+            hermano_id,
+            self._consent_version,
+            purpose="simulation",
+        )
         allowed_action = (
             BidActionClass.START_OR_BRIDGE
             if offer.kind == OfferKind.NEW_THREAD
@@ -480,6 +523,10 @@ class CoordinationService:
             raise InvalidCoordinationDecision(f"unknown selected bid {error.args[0]!r}") from error
         if any(bid.decision != BidDecision.BID for bid in selected):
             raise InvalidCoordinationDecision("only actual bids can receive grants")
+        self._require_recipient_consent(
+            room_id,
+            tuple(bid.hermano_id for bid in selected),
+        )
         if offer.kind == OfferKind.NEW_THREAD:
             if len(selected) > 1:
                 raise InvalidCoordinationDecision(
@@ -503,6 +550,16 @@ class CoordinationService:
         if len(set(redundancy_keys)) != len(redundancy_keys):
             raise InvalidCoordinationDecision("redundant openings cannot both receive grants")
 
+        gate = self._room_gate.assess_allocation(
+            room_id,
+            offer_kind=offer.kind.value,
+            inspiration_seq=offer.inspiration_context_ref.seq,
+            selected_count=len(selected),
+        )
+        if not gate.allowed:
+            raise InvalidCoordinationDecision(
+                f"light allocation gate denied grants: {', '.join(gate.reason_codes)}"
+            )
         snapshot = self._event_log.snapshot(room_id)
         allocation_id = _stable_id("allocation", room_id, idempotency_key)
         hard_grant_expiry = now + grant_ttl
@@ -564,6 +621,7 @@ class CoordinationService:
                 "allocation_context_ref": _context_dict(
                     ContextReference(room_id, snapshot.seq, snapshot.content_hash)
                 ),
+                "allocation_gate_assessment": gate.as_dict(),
                 "grants": grants,
                 "not_granted_bid_ids": [
                     bid.bid_id for bid in all_bids if bid.bid_id not in selected_ids
@@ -623,6 +681,69 @@ class CoordinationService:
             raise InvalidCoordinationDecision(
                 "coordination policy and consent versions must match the aggregate"
             )
+
+    def _require_recipient_consent(
+        self,
+        room_id: str,
+        recipient_ids: Iterable[str],
+    ) -> None:
+        for hermano_id in recipient_ids:
+            self._policy_registry.require_consent(
+                room_id,
+                hermano_id,
+                self._consent_version,
+                purpose="simulation",
+            )
+
+    def _reactive_cooldown_recipients(
+        self,
+        room_id: str,
+        *,
+        trigger_message_id: str,
+        recipient_ids: tuple[str, ...],
+        now: datetime,
+    ) -> tuple[str, ...]:
+        requested = set(recipient_ids)
+        cooled: set[str] = set()
+        events = self._event_log.events(room_id)
+        task_owners = {
+            grant["task"]["task_id"]: grant["hermano_id"]
+            for event in events
+            if event.kind == "conductor.allocation_recorded"
+            for grant in event.payload["grants"]
+        }
+        for event in events:
+            if (
+                event.kind != "conductor.offer_created"
+                or event.payload["offer_kind"] != OfferKind.REACTIVE.value
+                or event.payload["trigger_message_id"] != trigger_message_id
+                or now >= datetime.fromisoformat(event.payload["do_not_reoffer_before"])
+            ):
+                continue
+            offer_id = event.payload["offer_id"]
+            cooled.update(
+                bid.payload["hermano_id"]
+                for bid in events
+                if bid.kind == "hermano.bid_recorded"
+                and bid.payload["offer_id"] == offer_id
+                and bid.payload["decision"] == BidDecision.PASS.value
+            )
+            cooled.update(
+                task_owners[decision.payload["task_id"]]
+                for decision in events
+                if decision.kind == "hermano.revalidation_recorded"
+                and decision.payload["decision"] == "withdraw"
+                and decision.payload["task_id"] in task_owners
+                and decision.payload["task_id"]
+                in {
+                    grant["task"]["task_id"]
+                    for allocation in events
+                    if allocation.kind == "conductor.allocation_recorded"
+                    and allocation.payload["offer_id"] == offer_id
+                    for grant in allocation.payload["grants"]
+                }
+            )
+        return tuple(sorted(cooled & requested))
 
 
 def _reason_codes(values: Iterable[str]) -> tuple[str, ...]:
